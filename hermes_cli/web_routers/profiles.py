@@ -819,7 +819,10 @@ async def list_profiles_endpoint(request: Request):
     payload = await _read_profiles()
     try:
         from hermes_cli.profile_acl import allowed_profiles as _allowed, identity_from as _ident
-        allowed = _allowed(_ident(getattr(request.state, "session", None)))
+        ident = _ident(getattr(request.state, "session", None))
+        # No interactive identity = operator/internal surface: unrestricted, the same rule as
+        # _acl_visible_profiles and the session-privacy seam.
+        allowed = _allowed(ident) if ident else None
         if allowed is not None:
             payload = {"profiles": [p for p in payload.get("profiles", [])
                                     if p.get("name") in allowed]}
