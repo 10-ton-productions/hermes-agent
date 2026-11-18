@@ -19,6 +19,7 @@ allowlists the public ones.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -27,7 +28,7 @@ from typing import Any, Deque, Dict
 from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit, urlunparse
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -683,6 +684,149 @@ async def api_auth_me(request: Request):
         "org_id": sess.org_id, "provider": sess.provider, "expires_at": sess.expires_at}
 
 
+@router.get("/api/auth/verify", name="auth_verify")
+async def api_auth_verify(request: Request):
+    """Traefik forwardAuth target for /cards: 200 with a valid session, else 302 to /login.
+
+    The proxy calls this with the ORIGINAL request's headers (cookies included). 2xx = allow,
+    anything else = deny.
+
+    WHY THIS VERIFIES BY HAND rather than delegating to ``gated_auth_middleware``: this path must be
+    listed in ``_GATE_PUBLIC_PREFIXES`` or the app-wide gate 401s it before the handler runs (the
+    gate cannot authorize itself). Public to the gate means the gate no longer checks it, so the
+    handler MUST perform the verification itself - a first cut that called the middleware returned
+    200 for every anonymous request, because the middleware's own public-path check short-circuited.
+
+    Translations the proxy/browser need:
+      * DENY -> 302 to /login. The gate's 401 JSON carries ``login_url``; a browser cannot follow
+        JSON, so it is returned as a redirect and the normal login flow runs.
+      * ALLOW after a token REFRESH -> the rotated Set-Cookie headers are copied onto the 200, or
+        the browser keeps the stale token and re-verifies on every request.
+    """
+    if not getattr(request.app.state, "auth_required", False):
+        # Loopback/no-auth mode: refuse rather than rubber-stamp an instance with no auth at all.
+        return JSONResponse(
+            {"error": "auth_not_required", "detail": "Auth gate is not active on this instance."},
+            status_code=404)
+
+    from hermes_cli.dashboard_auth.base import ProviderError
+    from hermes_cli.dashboard_auth.cookies import read_session_cookies, read_session_provider
+    from hermes_cli.dashboard_auth.middleware import (
+        _attempt_refresh, _extract_bearer, _unauth_response, _verify_access_token,
+        unreachable_response)
+    from hermes_cli.dashboard_auth.prefix import prefix_from_request
+    from starlette.concurrency import run_in_threadpool
+
+    def _to_login(reason: str) -> Response:
+        """Turn the gate's own unauthorized response into something a browser can follow.
+
+        The gate builds ``login_url`` from the request URL, which behind the proxy is
+        ``http://127.0.0.1:4861`` - returned as-is the browser would be sent to its OWN loopback and
+        the login would fail. Only the PATH is kept, so the redirect stays same-origin (the proxy
+        rewrites Location for proxied requests, but not necessarily for an auth response it
+        generates itself).
+        """
+        base = _unauth_response(request, reason=reason)
+        login_url = ""
+        try:
+            login_url = str(json.loads(bytes(base.body).decode("utf-8")).get("login_url") or "")
+        except Exception:
+            login_url = ""
+        path = urlparse(login_url).path if login_url else ""
+        if not path.startswith("/"):
+            path = f"{prefix_from_request(request)}/login"
+        if path in ("/login", "/login/"):
+            # Preserve where the visitor was headed so login returns them there.
+            # X-Forwarded-Uri is the ORIGINAL path the browser asked for (Traefik sets it; the
+            # auth request itself is addressed to this endpoint).
+            nxt = str(request.headers.get("x-forwarded-uri", "") or "").strip()
+            if nxt.startswith("/") and not nxt.startswith("//") and nxt not in ("/login", "/login/"):
+                path = f"{path}?next={quote(nxt, safe='')}"
+        # MUST be absolute: Traefik resolves a relative Location against the AUTH BACKEND's own
+        # address, so a bare "/login" reaches the browser as http://127.0.0.1:4861/login and the
+        # login fails. Rebuild from the forwarded headers instead.
+        proto = str(request.headers.get("x-forwarded-proto", "") or "").strip() or request.url.scheme
+        host = str(request.headers.get("x-forwarded-host", "") or "").strip() \
+            or str(request.headers.get("host", "") or "").strip()
+        url = f"{proto}://{host}{path}" if host else path
+        return RedirectResponse(url=url, status_code=302)
+
+    def _carry_cookies(src, dst):
+        try:
+            for key, value in src.headers.items():
+                if key.lower() == "set-cookie":
+                    dst.headers.append("set-cookie", value)
+        except Exception:
+            pass
+        return dst
+
+    def _allow(session) -> Response:
+        out = Response(status_code=200)
+        # Copied upstream when authResponseHeaders is configured. Not secrets: an email and an
+        # opaque user id, both already known to the authenticated client.
+        out.headers["X-Hermes-User"] = str(getattr(session, "email", "") or "")
+        out.headers["X-Hermes-User-Id"] = str(getattr(session, "user_id", "") or "")
+        out.headers["X-Hermes-Provider"] = str(getattr(session, "provider", "") or "")
+        return out
+
+    try:
+        # 1. Native-app bearer (RFC 8252), same provider stack, no cookie read.
+        bearer = _extract_bearer(request)
+        if bearer:
+            try:
+                session = _verify_access_token(request, access_token=bearer, audit=False)
+            except ProviderError as e:
+                if _foreign_token(e, bearer):
+                    return _to_login("invalid_or_expired_session")
+                return unreachable_response(str(e))
+            return _allow(session) if session is not None else _to_login("invalid_or_expired_session")
+
+        # 2. Cookie session, refreshing if the access token has expired.
+        at, rt = read_session_cookies(request)
+        provider_hint = read_session_provider(request)
+        if not at and not rt:
+            return _to_login("no_cookie")
+        session = None
+        if at:
+            try:
+                session = _verify_access_token(request, access_token=at, provider_hint=provider_hint)
+            except ProviderError as e:
+                if _foreign_token(e, at):
+                    session = None
+                else:
+                    return unreachable_response(str(e))
+        if session is None:
+            if not rt:
+                return _to_login("invalid_or_expired_session")
+            try:
+                refreshed = await run_in_threadpool(
+                    _attempt_refresh, request, refresh_token=rt, provider_hint=provider_hint)
+            except ProviderError as e:
+                if _foreign_token(e, at):
+                    return _to_login("invalid_or_expired_session")
+                return unreachable_response(str(e))
+            if refreshed is None:
+                return _to_login("invalid_or_expired_session")
+            new_session, provider = refreshed[0], refreshed[1]
+            # Mirror _serve_refreshed: a rotated refresh token MUST be written back (reuse
+            # detection would otherwise revoke the session).
+            from hermes_cli.dashboard_auth.middleware import (
+                _expires_in_seconds, detect_https)
+            from hermes_cli.dashboard_auth.cookies import set_session_cookies
+            out = _allow(new_session)
+            set_session_cookies(
+                out, access_token=new_session.access_token,
+                refresh_token=new_session.refresh_token,
+                access_token_expires_in=_expires_in_seconds(new_session),
+                use_https=detect_https(request), prefix=prefix_from_request(request),
+                provider=provider)
+            return out
+        return _allow(session)
+    except Exception:
+        _log.exception("forwardAuth verify failed")
+        return JSONResponse({"error": "unavailable"}, status_code=503)
+
+
 @router.post("/api/auth/ws-ticket", name="auth_ws_ticket")
 async def api_auth_ws_ticket(request: Request):
     """Mint a 30s single-use ticket for a WS upgrade (browsers cannot set
@@ -692,9 +836,15 @@ async def api_auth_ws_ticket(request: Request):
     # On the gateway's Webapp the ticket carries the login's sign-in binding, so the socket it opens
     # closes at sign-out (``hermes_cli.webapp_sign_in``).
     signed_in = webapp_sign_in.sign_in_of(request)
-    ticket = mint_ticket(user_id=sess.user_id, provider=sess.provider, issuer=sess.issuer,
+    # 10 Ton: mint the EMAIL as the WS identity whenever the provider supplies one, so the
+    # profile ACL sees the same identity on the socket path as it does on HTTP. A Google
+    # session's user_id is the Google `sub`, which is not in the crew map, so minting the raw
+    # user_id left Google users unroutable and 403'd on any profile-scoped RPC. Fall back to
+    # user_id for providers with no email (basic).
+    _ws_identity = (getattr(sess, "email", "") or "").strip().lower() or sess.user_id
+    ticket = mint_ticket(user_id=_ws_identity, provider=sess.provider, issuer=sess.issuer,
                          extra={"sign_in": signed_in} if signed_in else None)
-    _audit(request, AuditEvent.WS_TICKET_MINTED, provider=sess.provider, user_id=sess.user_id)
+    _audit(request, AuditEvent.WS_TICKET_MINTED, provider=sess.provider, user_id=_ws_identity)
     return {"ticket": ticket, "ttl_seconds": TTL_SECONDS}
 
 
@@ -764,3 +914,29 @@ async def auth_native_refresh(request: Request, body: _NativeRefreshBody):
     return JSONResponse(
         {"error": "session_expired",
          "detail": "Refresh token expired or invalid; start a new sign-in."}, status_code=401)
+
+
+def _foreign_token(err, token: str = "") -> bool:
+    """True when a verify failure means "this credential is not ours".
+
+    A failed verification is normally an outage (503), which must NOT force a re-login. But a
+    credential issued by a provider we no longer serve is different: nobody can fix it by waiting,
+    and a 503 leaves the client wedged because a 503 never redirects to /login.
+
+    The provider chain re-raises ``ProviderError(provider_name)``, discarding the real reason, so
+    the message is often just a provider name and cannot be matched on. Fall back to the credential
+    itself: a JWT whose ``iss`` is not one of the issuers we serve is not ours.
+    """
+    msg = str(err).lower()
+    if any(s in msg for s in ("unable to find a signing key that matches",
+                              "verification failed", "missing 'sub'")):
+        return True
+    try:
+        import base64 as _b64
+        import json as _json
+        part = (token or "").split(".")[1]
+        part += "=" * (-len(part) % 4)
+        iss = str(_json.loads(_b64.urlsafe_b64decode(part)).get("iss", "")).lower()
+        return bool(iss) and not iss.endswith("accounts.google.com")
+    except Exception:
+        return False

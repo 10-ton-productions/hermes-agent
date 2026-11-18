@@ -495,6 +495,8 @@ def render_login_html(*, next_path: str = "", prefix: str = "") -> str:
     providers = list_session_providers()
     if not providers:
         return _EMPTY_HTML
+    # OIDC/SSO providers render first; password form is the admin fallback.
+    providers = sorted(providers, key=lambda p: bool(getattr(p, "supports_password", False)))
     # URL-encode then HTML-escape, matching the gate's ``_safe_next_target``
     # shape so a round-tripped value is byte-identical.
     next_qs = f"&next={html.escape(quote(next_path, safe=''), quote=True)}" if next_path else ""
@@ -590,7 +592,7 @@ def _render_password_form(provider, next_path: str, *, prefix: str = "") -> str:
     return (
         f'      <form class="provider-form" data-provider="{pname}" '
         f'autocomplete="on">\n'
-        f'        <div class="form-title">Sign in with {plabel}</div>\n'
+        f'        <div class="form-title">Administrator sign-in ({plabel} only)</div>\n'
         f'        <input type="hidden" name="next" value="{safe_next}">\n'
         f'        <label class="field">\n'
         f'          <span class="field-label">Username</span>\n'
