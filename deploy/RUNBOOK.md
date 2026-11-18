@@ -45,3 +45,18 @@ sudo HERMES_IMAGE=<tag> docker compose -p ff-hermes-staging --env-file /docker/f
 See the gbrain handoff `projects/infra/handoffs/hermes-upgrade` for the exact commands used, the
 state.db copy path and the old image digest. Rollback restores `compose/docker-compose.v0.21.4.yml`
 (with the `.patched` files still in `/docker/ff-hermes`) and the pre-switch `state.db` copy.
+
+## CI: the production overlay-build runner (exception)
+
+Production runs no CI (2026-11-18), with ONE narrow exception approved by Dustin on 2026-11-18
+("Prod, overlay build only (Recommended)"): `hermes-ci-runner.service` on srv1713099 builds this
+repo's overlay image and nothing else.
+- User `hermes-ci` (docker group), state `/var/lib/hermes-ci`, tarball + reset in `/opt/hermes-ci-runner`
+  (installed by `deploy/host/hermes-ci-runner/install.sh <version>`). Ephemeral JIT runner, one job per
+  start, registered only on `10-ton-productions/hermes-agent-10ton` with label `hermes-overlay`;
+  CPUQuota 100%, MemoryMax 2G.
+- Workflow `.github/workflows/10ton-image.yml` runs `deploy/build.sh` on pushes to `10ton/main`; the
+  image lands in production's docker as `hermes-agent-10ton:<upstream>-10ton.<sha>`. Deploying it is
+  still the manual, announced `deploy/switch.sh`.
+- Upstream's workflows and dependabot config are removed on this branch.
+- Off: `sudo systemctl disable --now hermes-ci-runner`.
