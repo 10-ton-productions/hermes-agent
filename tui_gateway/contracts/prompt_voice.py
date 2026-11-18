@@ -42,7 +42,6 @@ class PromptSubmitParams(SessionParams):
     truncate_before_row_id: int | None = None
     truncate_before_message_id: str | None = None
     confirm_truncate: bool | None = None
-    confirm_deep_truncate: bool | None = None  # compat shim for v0.22.0 clients; accepted and ignored until the backend upgrade.
     confirm_empty_truncate: bool | None = None
     confirm_deep_truncate: bool | None = None  # send when the cut archives >1 user turn (enforced next release)
     rebind_survivor_row_ids: list[int] | None = None
