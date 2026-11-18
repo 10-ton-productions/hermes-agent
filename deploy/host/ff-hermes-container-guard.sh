@@ -6,6 +6,7 @@
 # plus a fresh re-check right before start, so a deploy in flight is never fought.
 DRY=0
 [ "$1" = "--dry-run" ] && DRY=1
+[ -e /run/ff-hermes-switch.lock ] && exit 0   # deploy/switch.sh or rollback.sh is mid-change
 NAME=${GUARD_NAME:-ff-hermes-ff-hermes-1}
 LOG=/var/log/ff-hermes-container-guard.log
 [ -f "$LOG" ] && [ "$(stat -c%s "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
