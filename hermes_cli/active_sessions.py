@@ -15,6 +15,7 @@ import math
 import os
 import stat
 import threading
+import signal
 import time
 import uuid
 from contextlib import contextmanager, suppress
@@ -568,6 +569,103 @@ def _lease_entry(
     return entry
 
 
+
+# --------------------------------------------------------------- automated-lease preemption
+# The lease marker an AUTOMATED delivery turn stamps on itself. Deliberately NOT
+# ``bot_live_delivery_consumer``: that key means "drain my mailbox", and a one-shot -Q turn has no
+# mailbox poller, so later deliveries would queue into a mailbox nobody drains -- silent loss.
+AUTOMATED_TURN_KEY = "automated_delivery_turn"
+
+# Surfaces a HUMAN is waiting on. Only these may preempt; a cli->cli preempt would let one
+# automation kill another and destroy the fleet's target_busy serialization.
+_INTERACTIVE_SURFACES = frozenset({"desktop", "tui"})
+
+# How long to wait for a preempted holder to stop RUNNING before refusing to take its lease.
+# Measured: a SIGTERM-catching turn (an in-flight tool call) kept running ~989 ms, a normal one
+# ~5 ms. The budget must cover the slow case, because taking the lease while the old holder is
+# still writing is the two-writer hole exclusivity exists to prevent.
+_PREEMPT_STOP_TIMEOUT_S = 10.0
+_PREEMPT_POLL_S = 0.02
+
+
+def _is_automated_lease(entry: dict[str, Any] | None) -> bool:
+    """True when a lease was stamped by an automated (non-human) turn."""
+    return bool(((entry or {}).get("metadata") or {}).get(AUTOMATED_TURN_KEY) is True)
+
+
+def _may_preempt_automated(surface: str, metadata: Optional[dict[str, Any]], existing: dict[str, Any]) -> bool:
+    """An INTERACTIVE claimant may take the lease from a marked AUTOMATED holder.
+
+    Both directions are required: the incoming claim must be a human surface and not itself
+    automated, and the holder must be marked automated. Anything else keeps the strict refusal.
+    """
+    if str(surface or "").strip().lower() not in _INTERACTIVE_SURFACES:
+        return False
+    if (metadata or {}).get(AUTOMATED_TURN_KEY) is True:
+        return False
+    return _is_automated_lease(existing)
+
+
+def _terminate_preempted(entry: dict[str, Any]) -> bool:
+    """Best-effort graceful stop of a preempted automated holder. Never raises.
+
+    SIGTERM (not SIGKILL): the automated turn unwinds through cli.py's graceful shutdown path and
+    the kernel releases its flock and its lease on exit. A pid that is already gone is success.
+
+    WAITS for the holder to stop RUNNING before returning. SIGTERM is asynchronous and a turn can
+    catch it while finishing an in-flight tool call — measured: a SIGTERM-catching process kept
+    RUNNING ~989 ms after the signal, while a normal one stopped in ~5 ms. Taking the lease while
+    the old holder is still writing would create exactly the two-writer window that per-session
+    exclusivity exists to prevent, so the caller must not proceed until this returns.
+
+    Returns True when the holder is provably no longer running (gone or a reaped zombie).
+    """
+    try:
+        pid = int(entry.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        logger.info("Preemption: sent SIGTERM to automated holder pid=%s", pid)
+    except ProcessLookupError:
+        return True  # already gone; the lease is ours to take
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Preemption: could not signal pid=%s (%s)", pid, exc)
+        return False
+
+    # Bounded wait for the holder to stop running. A process that exits becomes a zombie until it
+    # is reaped (by its own parent), and a zombie is NOT a writer, so 'Z' counts as stopped.
+    deadline = time.monotonic() + _PREEMPT_STOP_TIMEOUT_S
+    while time.monotonic() < deadline:
+        state = _process_state(pid)
+        if state is None or state == "Z":
+            return True
+        time.sleep(_PREEMPT_POLL_S)
+    logger.warning(
+        "Preemption: automated holder pid=%s still running after %.1fs; refusing to take the "
+        "lease while another writer may be live", pid, _PREEMPT_STOP_TIMEOUT_S,
+    )
+    return False
+
+
+def _process_state(pid: int) -> Optional[str]:
+    """Linux process state letter from /proc, or None when the pid is gone. Never raises.
+
+    ``os.kill(pid, 0)`` is NOT sufficient here: it succeeds on a ZOMBIE, so a poll built on it
+    reports a long-dead process as still alive (measured: both a fast and a slow exit read as
+    'still running' for the whole timeout).
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    try:
+        return raw[raw.rindex(")") + 2]  # comm may hold spaces/parens: split after the last ')'
+    except (ValueError, IndexError):
+        return None
+
 def try_acquire_active_session(
     *, session_id: str, surface: str, config: Any, metadata: Optional[dict[str, Any]] = None,
     registry_home: str | Path | None = None, track_liveness: bool = False,
@@ -643,6 +741,41 @@ def try_acquire_active_session(
                     entries[index] = entry
                     _write_entries(state_path, entries)
                     return lease, None
+                # PREEMPT AN AUTOMATED TURN (2026-10-20, t20261020-0165). The fleet dispatcher
+                # delivers a queue row by running a whole turn in the target's canonical Bot Chat
+                # ('hermes -p <p> chat -c "Bot Chat" -Q'), which held that session's exclusive
+                # lease for 29 MINUTES and refused the operator's own desktop message with
+                # "This chat is open in another Hermes window/terminal". An interactive claim must
+                # never be refused by an automated one, so a HUMAN surface takes the lease from a
+                # marked AUTOMATED holder.
+                #
+                # Terminating the holder BEFORE taking the lease is what makes this safe: the
+                # exclusivity exists to prevent two writers in one session, and simply stealing
+                # the entry would leave the automated turn still writing. The holder is an
+                # automated delivery, so its payload is durable (the dispatcher keeps the DM file
+                # and its retry adopts the unanswered turn); cli.py has a graceful SIGTERM path
+                # with an exit watchdog. An INTERACTIVE holder is NEVER preempted, and an
+                # automated claim never preempts anything -- so the fleet's target_busy
+                # serialization between deliveries is untouched.
+                if _may_preempt_automated(surface, metadata, existing):
+                    # HONOUR THE VERDICT (t20261020-0234, ship). _terminate_preempted returns
+                    # True ONLY when the holder is provably no longer running, and False after its
+                    # bounded wait. Taking the lease on a False would leave the preempted turn
+                    # still writing the session -- the two-writer window this exclusivity exists
+                    # to prevent. On False we fall through to the refusal below instead.
+                    if _terminate_preempted(existing):
+                        entries[index] = entry
+                        _write_entries(state_path, entries)
+                        logger.info(
+                            "Preempted an automated turn holding session %s (pid=%s) for an "
+                            "interactive %s claim", key, existing.get("pid"), surface,
+                        )
+                        return lease, None
+                    logger.warning(
+                        "Preemption of session %s did not complete (holder pid=%s still running); "
+                        "refusing the interactive claim rather than risk two writers",
+                        key, existing.get("pid"),
+                    )
                 return refuse(
                     session_already_owned_message(key, existing), SESSION_NOT_OWNED,
                     "Refused active session %s: already held by pid=%s surface=%s",
