@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Callable, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
@@ -257,6 +257,138 @@ async def _on_transcript_pool(fn: Callable, *args, **kwargs):
         _TRANSCRIPT_POOL, functools.partial(context.run, fn, *args, **kwargs))
 
 
+def _viewer_identity(request) -> str:
+    """The caller's identity for hidden-session ownership, or "" for an operator surface.
+
+    Returns BOTH the email and the transport-qualified user id joined, so a caller matches a row
+    whose `user_id` is stored either way ("google:dustin@10ton.com" or a bare sub). Empty means
+    no interactive login (stdio / internal credential / legacy token) - an operator surface, which
+    keeps its unrestricted read.
+    """
+    try:
+        s = getattr(getattr(request, "state", None), "session", None)
+        if s is None:
+            return ""
+        email = str(getattr(s, "email", "") or "").strip().lower()
+        uid = str(getattr(s, "user_id", "") or "").strip().lower()
+        prov = str(getattr(s, "provider", "") or "").strip().lower()
+        parts = [p for p in (email, uid, f"{prov}:{uid}" if prov and uid else "") if p]
+        return "|".join(parts)
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# SESSION PRIVACY — the one seam
+#
+# WHY THIS IS A DEPENDENCY AND NOT A CHECK IN EACH HANDLER
+#   On 2026-10-21 the ownership rule held on 2 of 17 routes. /messages returned a
+#   transcript body and took no Request at all. Every handler that must remember a
+#   guard is a habit; a new route inherits nothing. These three routers therefore
+#   share ONE gate that runs before every handler they own, present and future.
+#
+# THE RULE
+#   - no interactive identity (stdio, internal token, legacy) = operator surface: unchanged
+#   - admin = full access (the operator is never locked out)
+#   - a named profile must be in the caller's ACL (home + shared + grants)
+#   - a named session the caller does not own is 404 — the same answer as absent
+#   - mutations are operator-only; crew read
+# ---------------------------------------------------------------------------
+
+def _viewer_tokens(request) -> list[str]:
+    """The caller's identity tokens, or [] for an operator/internal surface."""
+    return [t for t in (_viewer_identity(request) or "").split("|") if t]
+
+
+def _viewer_is_admin(tokens: list[str]) -> bool:
+    try:
+        from hermes_cli.profile_acl import is_admin
+    except Exception:
+        return False
+    return any(is_admin(t) for t in tokens)
+
+
+def _viewer_home(tokens: list[str]) -> str:
+    try:
+        from hermes_cli.profile_acl import profile_for
+    except Exception:
+        return ""
+    for t in tokens:
+        home = profile_for(t)
+        if home:
+            return str(home)
+    return ""
+
+
+def _row_visible(row, request, serving_profile: Optional[str]) -> bool:
+    """The single read rule: is this session row the caller's to see?
+
+    Mirrors the ladder in ``_timeline_session_id`` — one implementation, so the
+    list, the transcript, the search hit and the roster card cannot disagree.
+    """
+    tokens = _viewer_tokens(request)
+    if not tokens:
+        return True                      # operator/internal surface
+    if _viewer_is_admin(tokens):
+        return True
+    owner = str((row or {}).get("user_id") or "").strip().lower()
+    if owner:
+        return owner in {t.lower() for t in tokens}
+    # An unowned row is readable only inside the viewer's own home profile.
+    home = _viewer_home(tokens)
+    return bool(home) and home.lower() == str(serving_profile or "").strip().lower()
+
+
+def _require_profile_access(request, profile: Optional[str]) -> None:
+    if not profile:
+        return
+    tokens = _viewer_tokens(request)
+    if not tokens or _viewer_is_admin(tokens):
+        return
+    try:
+        from hermes_cli.profile_acl import profile_allowed
+    except Exception as exc:
+        raise HTTPException(status_code=403, detail="Profile access unavailable") from exc
+    if not any(profile_allowed(t, profile) for t in tokens):
+        raise HTTPException(status_code=403, detail="Not allowed for this profile")
+
+
+async def _session_privacy_gate(request: Request, profile: Optional[str] = Query(None)) -> None:
+    """Runs before every route on the three session routers. One seam, no exceptions."""
+    _require_profile_access(request, profile)
+    tokens = _viewer_tokens(request)
+    if not tokens or _viewer_is_admin(tokens):
+        return
+
+    # Crew read. They do not delete, rename, pr, import or bulk-edit.
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        raise HTTPException(status_code=403, detail="Operator only")
+
+    sid = (request.path_params or {}).get("session_id")
+    if not sid:
+        return
+
+    def _check(store):
+        resolved = _resolve_session_id(store, sid)
+        row = store.sessions.get(resolved) if resolved else None
+        return row is not None and _row_visible(
+            {"user_id": row.user_id}, request, _serving_profile(profile))
+
+    try:
+        ok = await asyncio.to_thread(_with_db, profile, _check, read_only=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # A guard that cannot read the row must not pass it.
+        raise HTTPException(status_code=403, detail="Not allowed") from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+
+
+for _r in (list_router, search_router, manage_router):
+    _r.dependencies.append(Depends(_session_privacy_gate))
+
+
 def _serving_profile(profile: Optional[str]) -> str:
     """The profile name rows are stamped with: the requested one, else the
     serving process's own — so default-profile rows never circulate unowned."""
@@ -337,6 +469,10 @@ def get_sessions(
             total = store.sessions.count_sessions(SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
+            _tokens = _viewer_tokens(request)
+            if _tokens and not _viewer_is_admin(_tokens):
+                sessions = [s for s in sessions if _row_visible(s, request, row_profile)]
+                total = len(sessions)
             for s in sessions:
                 s["is_active"] = _is_active(s, now)
                 s["profile"] = row_profile
@@ -401,6 +537,7 @@ def _is_compression_edge(child, parent) -> bool:
 
 @search_router.get("/api/sessions/search")
 async def search_sessions(
+    request: Request,
     q: str = "", limit: int = 20, profile: Optional[str] = None, source: str | None = None,
     sources: str | None = None, exclude_sources: str | None = None):
     """Search sessions by ID (first) plus FTS5 message content.
@@ -486,6 +623,8 @@ async def search_sessions(
                     entry = store.sessions.summary(sid)
                 except Exception:
                     entry = None
+                if entry and not _row_visible({"user_id": entry.session.user_id}, request, row_profile):
+                    return
                 if entry:
                     row = entry.session
                     last_active = entry.last_active or row.started_at
@@ -1036,13 +1175,65 @@ async def get_session_messages(
     }
 
 
-def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
+def _timeline_session_id(store, session_id: str, owner: str, viewer: str = "") -> tuple[str, str]:
     """Return the IDs to report and read, respectively."""
     # Durable jump addresses are exact ids, never title/prefix guesses. A NULL
     # legacy owner belongs to this profile's store, just like /messages pages.
+    #
+    # HIDDEN + OWNERSHIP (2026-10-20). The LIST path has always appended `s.hidden = 0`, so a
+    # hidden session never appears in a sidebar - but this READ path had no hidden term, so the
+    # same row was readable by anyone holding its id, and ids travel in URLs and in the rail.
+    #
+    # A blanket `hidden = 0` would be wrong: 18 of 21 profiles carry a hidden 'Bot Chat' whose
+    # user_id is the OPERATOR, and a crew member legitimately reaches several of those profiles
+    # (they are in shared_profiles). So a hidden row is readable by the person who OWNS it, and
+    # not by someone who merely may reach the profile. `viewer` is the caller's identity; empty
+    # means an operator/server surface, which keeps its unrestricted read.
     def owned(sid):
         row = store.sessions.get(sid)
-        return row is not None and row.profile_name in (None, owner)
+        if row is None or row.profile_name not in (None, owner):
+            return False
+        # DEFAULT DENY (operator ruling 2026-10-20): a session is private to its OWNING user and
+        # to an admin; nobody else. `hidden` is a SEPARATE axis (hidden = "not in the sidebar"),
+        # so a non-hidden row is NOT therefore public - measured: 35 non-hidden NULL-owner rows in
+        # shared bot profiles were readable by every crew member who reached the profile.
+        if not viewer:
+            return True                      # operator/server surface: unrestricted
+        tokens = set(t for t in viewer.split("|") if t)
+
+        def _adm() -> bool:
+            # `is_admin` matches ONE identity against the admins set, so each token must be tested
+            # separately - passing the joined viewer string never matches (measured).
+            try:
+                from hermes_cli.profile_acl import is_admin as _is_admin
+                return any(_is_admin(t) for t in tokens)
+            except Exception:
+                return False                 # a broken admin check must not widen access
+
+        if _adm():
+            return True                      # an admin sees every session
+        row_user = str(row.user_id or "")
+        if not row_user:
+            # NULL owner. Admin-only per ruling 3, EXCEPT in the viewer's own profile: measured,
+            # personal profiles hold their owner's own unowned rows (austin 30, dustin 16,
+            # kayson 35, frameforge 32), and denying those would lock a person out of their own
+            # history - the failure the operator explicitly warned against.
+            try:
+                from hermes_cli.profile_acl import profile_for as _profile_for
+                home = None
+                for t in tokens:
+                    p = _profile_for(t)
+                    if p:
+                        home = p
+                        break
+                if home and str(home).strip().lower() == str(owner).strip().lower():
+                    return True              # their own profile: the store is theirs
+            except Exception:
+                pass
+            return False                     # a shared profile with no owner: deny (fail closed)
+        if row_user in tokens or row_user.split(":")[-1] in tokens:
+            return True                      # the owner
+        return False                         # not the owner: DENY (hidden or not)
 
     if not owned(session_id):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
@@ -1059,7 +1250,7 @@ def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
 
 @manage_router.get("/api/sessions/{session_id}/timeline")
 async def get_session_timeline(
-    session_id: str, profile: Optional[str] = None,
+    request: Request, session_id: str, profile: Optional[str] = None,
     limit: int = Query(500, ge=1, le=500), after_row_id: int = Query(0, ge=0),
 ):
     """Prompt metadata only, including compacted display history (never rewind rows).
@@ -1068,9 +1259,10 @@ async def get_session_timeline(
     Entry ``row_id`` addresses the current representative for /messages/around.
     """
     owner = _serving_profile(profile)
+    viewer = _viewer_identity(request)
 
     def _read(store):
-        sid, read_sid = _timeline_session_id(store, session_id, owner)
+        sid, read_sid = _timeline_session_id(store, session_id, owner, viewer)
         timeline = store.messages.read_session_timeline(read_sid, limit=limit, after_row_id=after_row_id)
         return {"session_id": sid, "profile": owner,
                 "entries": [{"row_id": e.row_id, "preview": e.preview, "timestamp": e.timestamp}
@@ -1084,15 +1276,16 @@ async def get_session_timeline(
 
 @manage_router.get("/api/sessions/{session_id}/messages/around")
 async def get_session_messages_around(
-    session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
+    request: Request, session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
     limit: int = Query(120, ge=1, le=120),
     tool_preview_chars: _ToolPreviewChars = None,
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     owner = _serving_profile(profile)
+    viewer = _viewer_identity(request)
 
     def _read(store):
-        sid, read_sid = _timeline_session_id(store, session_id, owner)
+        sid, read_sid = _timeline_session_id(store, session_id, owner, viewer)
         page = store.messages.read_prompt_page(
             read_sid, row_id, limit=limit, tool_preview_chars=tool_preview_chars)
         if page is None:
