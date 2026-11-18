@@ -1,0 +1,77 @@
+services:
+  ff-hermes:
+    image: nousresearch/hermes-agent@sha256:eaa1c0b93eea54dadb8b072ffaffd569f93af444eacc2f3a0a2a9cca6932792b
+    restart: unless-stopped
+    entrypoint:
+    - /opt/hermes/docker/entrypoint-dispatch.sh
+    command:
+    - dashboard
+    - --host
+    - 0.0.0.0
+    - --no-open
+    ports:
+    - 127.0.0.1:${PUBLIC_PORT}:9119
+    - 127.0.0.1:4862:8642   # Hermes api_server platform (peer gateway) - loopback only
+    environment:
+      TZ: America/Denver
+      HERMES_HOME: /opt/data
+      HERMES_UID: '99'
+      HERMES_GID: '100'
+      HERMES_WRITE_SAFE_ROOT: /opt/data:/tmp
+      EGON_HOURS_DSN: postgres://backlot:@backlot-db:5432/backlot
+      EGON_HOURS_RECIPIENTS: austin@10ton.com,benton@10ton.com,dustin@10ton.com,kaysonspringer@gmail.com,kellyvrooman@gmail.com,ai.team@10ton.com,mike@10ton.com,ea@10ton.com,trent@10ton.com
+      EGON_SLACK_MAP: austin@10ton.com:U0AGAE5NHME,benton@10ton.com:U0BQ6S3G7R7,dustin@10ton.com:U0BKA7RMJN7,kaysonspringer@gmail.com:U0C7081U8E8,kellyvrooman@gmail.com:U0BRZU6GF9N,ai.team@10ton.com:U0BJ69ZF03Z,mike@10ton.com:U0BQAEEFKC2,ea@10ton.com:U0C320AJ1PW,trent@10ton.com:U0BR4RHUGKS
+      BACKLOT_DB_PASSWORD: ''
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PLAYWRIGHT_BROWSERS_PATH: /opt/hermes/.playwright
+      npm_config_install_links: 'false'
+      HERMES_WEB_DIST: /opt/hermes/hermes_cli/web_dist
+      HERMES_TUI_DIR: /opt/hermes/ui-tui
+      HERMES_INFERENCE_PROVIDER: custom
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      SLACK_BOT_TOKEN: ''
+      SLACK_APP_TOKEN: ''
+      SLACK_ALLOWED_USERS: ''
+      SLACK_REQUIRE_MENTION: ''
+      SLACK_HOME_CHANNEL: ''
+    volumes:
+    - ./data:/opt/data
+    - ./login_page.py.patched:/opt/hermes/hermes_cli/dashboard_auth/login_page.py:ro
+    - ./_shared.py.patched:/opt/hermes/plugins/dashboard_auth/_shared.py:ro
+    - ./profile_acl.py.patched:/opt/hermes/hermes_cli/profile_acl.py:ro
+    - ./middleware.py.patched:/opt/hermes/hermes_cli/dashboard_auth/middleware.py:ro
+    - ./profiles_router.py.patched:/opt/hermes/hermes_cli/web_routers/profiles.py:ro
+    - ./sessions_router.py.patched:/opt/hermes/hermes_cli/web_routers/sessions.py:ro
+    - ./tui_server.py.patched:/opt/hermes/tui_gateway/server.py:ro
+    - ./hermes_state_schema.py.patched:/opt/hermes/hermes_state_schema.py:ro
+    - ./routes.py.patched:/opt/hermes/hermes_cli/dashboard_auth/routes.py:ro
+    - ./shim/providers.py:/opt/hermes/hermes_cli/providers.py:ro
+    - ./shim/prompt_voice.py:/opt/hermes/tui_gateway/contracts/prompt_voice.py:ro
+    - ./shim/sessions.py:/opt/hermes/tui_gateway/contracts/sessions.py:ro
+    # TEMP 2026-10-18: accept include_editorial kwarg sent by this image's api_server.py; remove when upstream is consistent.
+    - ./skills_tool.py.patched:/opt/hermes/tools/skills_tool.py:ro
+    labels:
+    - traefik.enable=true
+    - traefik.http.routers.ff-hermes-srv.rule=Host(`ff-hermes.srv1713099.hstgr.cloud`)
+    - traefik.http.routers.ff-hermes-srv.entrypoints=websecure
+    - traefik.http.routers.ff-hermes-srv.tls.certresolver=letsencrypt
+    - traefik.http.routers.ff-hermes-srv.service=ff-hermes-svc
+    - traefik.http.routers.ff-hermes-prod.rule=Host(`hermes.frameforge.ai`)
+    - traefik.http.routers.ff-hermes-prod.entrypoints=websecure
+    - traefik.http.routers.ff-hermes-prod.tls.certresolver=letsencrypt
+    - traefik.http.routers.ff-hermes-prod.service=ff-hermes-svc
+    - traefik.http.services.ff-hermes-svc.loadbalancer.server.port=9119
+    networks:
+      default: {}
+      ff-review_default: {}
+      ff-gateway_default: {}
+      backlot_default: {}
+networks:
+  ff-review_default:
+    external: true
+  ff-gateway_default:
+    external: true
+  backlot_default:
+    external: true
