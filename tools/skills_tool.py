@@ -274,7 +274,9 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
     return [dict(s) for s in skills]
 
 
-def find_all_skills(*, skip_disabled: bool = False) -> list[dict[str, Any]]:
+def find_all_skills(*, skip_disabled: bool = False, include_editorial: bool = False) -> list[dict[str, Any]]:
+    # 10 Ton: gateway/platforms/api_server.py (GET /v1/skills) passes include_editorial=True, which
+    # this signature lacked upstream (TypeError -> 500). Accepted as a no-op: same set as /skills list.
     """Loadable skills (name, description, category): ``name`` is what skill_view() accepts —
     the declared name, or the exact relative path for a same-tier duplicate. Shadowed and
     unloadable copies are left out. ``skip_disabled=True`` ignores disabled state (config UI)."""
