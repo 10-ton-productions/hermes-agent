@@ -1,0 +1,33 @@
+services:
+  ff-hermes:
+    image: nousresearch/hermes-agent@sha256:eaa1c0b93eea54dadb8b072ffaffd569f93af444eacc2f3a0a2a9cca6932792b
+    restart: unless-stopped
+    entrypoint: ["/opt/hermes/docker/entrypoint-dispatch.sh"]
+    command: ["dashboard", "--host", "0.0.0.0", "--no-open"]
+    ports:
+      # loopback only — the public door is Traefik/TLS, never the raw port
+      - "127.0.0.1:${PUBLIC_PORT}:9119"
+    environment:
+      TZ: America/Denver
+      HERMES_HOME: /opt/data
+      HERMES_UID: "99"
+      HERMES_GID: "100"
+      HERMES_WRITE_SAFE_ROOT: /opt/data
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PLAYWRIGHT_BROWSERS_PATH: /opt/hermes/.playwright
+      npm_config_install_links: "false"
+      HERMES_WEB_DIST: /opt/hermes/hermes_cli/web_dist
+      HERMES_TUI_DIR: /opt/hermes/ui-tui
+      # inference: the 10 Ton gateway (chat + media), NOT a vendor
+      HERMES_INFERENCE_PROVIDER: custom
+      OPENAI_BASE_URL: ${LITELLM_BASE_URL}
+      OPENAI_API_KEY: ${LITELLM_API_KEY}
+    volumes:
+      - ./data:/opt/data
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.ff-hermes.rule=Host(`hermes.frameforge.ai`) || Host(`ff-hermes.srv1713099.hstgr.cloud`)
+      - traefik.http.routers.ff-hermes.entrypoints=websecure
+      - traefik.http.routers.ff-hermes.tls.certresolver=letsencrypt
+      - traefik.http.services.ff-hermes.loadbalancer.server.port=9119

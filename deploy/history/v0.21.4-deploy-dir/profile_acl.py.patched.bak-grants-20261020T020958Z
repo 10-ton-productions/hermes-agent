@@ -1,0 +1,164 @@
+"""profile_acl — per-user profile isolation for the ff-hermes dashboard.
+
+WHY THIS EXISTS
+    Hermes profiles isolate STATE (config, .env, sessions, memory) but the dashboard is a
+    MACHINE-LEVEL surface: `GET /api/profiles` lists every profile to every signed-in user, and
+    every route/RPC that takes a `profile` parameter happily serves any of them. So a signed-in
+    artist could select another artist's profile and read their sessions. Hermes ships no per-user
+    profile ACL (`gateway.multiplex_profile_allowlist` was removed in a config migration).
+
+TWO SURFACES, ONE MAP
+    The dashboard reaches a profile through two different seams, and they carry DIFFERENT identity
+    fields:
+
+      * HTTP  - the verified Session, whose ``email`` is the natural key. Enforced in the auth
+                middleware (``dashboard_auth/middleware.py``).
+      * WS/RPC - the connection's ``auth_identity``, which carries ONLY ``user_id`` (the OIDC
+                ``sub``) and ``provider`` - the email is deliberately not propagated to the ticket.
+                Enforced in ``tui_gateway/server.py::_profile_scoped``.
+
+    So the map holds BOTH keys for each person (email and OIDC user id) and the lookup is a plain
+    dict hit on whichever the caller has. Emails contain ``@`` and user ids are digits, so the two
+    never collide.
+
+    The map lives OUTSIDE the container at /opt/data/crew-profile-map.json (host:
+    /docker/ff-hermes/data/crew-profile-map.json) so it can be edited without a rebuild.
+
+FAIL-CLOSED
+    A missing, unreadable or malformed map denies every non-admin named-profile request. Fail-open
+    would silently restore the leak this module exists to close.
+
+DISABLE
+    Set "enabled": false in the map file to turn enforcement off without unmounting anything.
+    Admins always retain full access, so an operator can never lock themselves out.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Optional
+
+_log = logging.getLogger("hermes_cli.profile_acl")
+
+MAP_PATH = os.environ.get("HERMES_PROFILE_ACL_MAP", "/opt/data/crew-profile-map.json")
+
+# Cache keyed on (mtime, size) so editing the file takes effect without a restart.
+_cache: dict = {"key": None, "data": None}
+
+
+def _load() -> dict:
+    """Read the map. Never raises: an unreadable map returns a deny-all config."""
+    try:
+        st = os.stat(MAP_PATH)
+        key = (st.st_mtime_ns, st.st_size)
+        if _cache["key"] == key and _cache["data"] is not None:
+            return _cache["data"]
+        with open(MAP_PATH, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            raise ValueError("map is not an object")
+
+        def _keys(name: str) -> set:
+            return {str(v).strip().lower() for v in (raw.get(name) or []) if str(v).strip()}
+
+        data = {
+            "enabled": bool(raw.get("enabled", True)),
+            "admins": _keys("admin_emails") | _keys("admin_user_ids"),
+            "map": {str(k).strip().lower(): str(v).strip()
+                    for k, v in (raw.get("map") or {}).items() if str(k).strip() and str(v).strip()},
+        }
+        _cache["key"], _cache["data"] = key, data
+        return data
+    except FileNotFoundError:
+        _log.error("profile_acl: map missing at %s - denying all non-admin access", MAP_PATH)
+    except Exception as exc:  # malformed JSON, permissions, ...
+        _log.error("profile_acl: map unreadable (%s) - denying all non-admin access", exc)
+    return {"enabled": True, "admins": set(), "map": {}}
+
+
+# ---- identity extraction -----------------------------------------------------
+
+def identity_from(session) -> str:
+    """Lowercased email for a verified Session, else ''."""
+    if session is None:
+        return ""
+    return str(getattr(session, "email", "") or "").strip().lower()
+
+
+def identity_from_user_id(raw: str) -> str:
+    """OIDC user id (``sub``) for a WS transport identity.
+
+    Accepts either the bare id or the ``<provider>:<user id>`` form
+    ``_transport_auth_user_id`` returns. Empty string means 'no interactive login'
+    (stdio, internal credential, legacy token) - callers must skip, not deny.
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    return value.split(":", 1)[-1].strip().lower()
+
+
+# ---- decisions ---------------------------------------------------------------
+
+def is_admin(identity: str) -> bool:
+    return bool(identity) and identity in _load()["admins"]
+
+
+def profile_for(identity: str) -> Optional[str]:
+    """The single profile this identity may reach, or None."""
+    return _load()["map"].get(str(identity or "").strip().lower())
+
+
+def allowed_profiles(identity: str) -> Optional[set]:
+    """Set of profile names this identity may reach.
+
+    None means 'no restriction' (enforcement disabled, or an admin). Callers MUST treat None as
+    'do not filter'.
+    """
+    cfg = _load()
+    if not cfg["enabled"] or is_admin(identity):
+        return None
+    own = cfg["map"].get(str(identity or "").strip().lower())
+    return {own} if own else set()
+
+
+def profile_allowed(identity: str, profile: str) -> bool:
+    """May `identity` act on `profile`? An empty profile means 'the caller's own default'."""
+    cfg = _load()
+    if not cfg["enabled"] or is_admin(identity):
+        return True
+    name = str(profile or "").strip()
+    if not name:
+        return True  # unscoped = the process default; the caller's own home
+    own = cfg["map"].get(str(identity or "").strip().lower())
+    return bool(own) and name == own
+
+
+def requested_profile(path: str, query_profile: str) -> str:
+    """The profile an HTTP request is trying to reach.
+
+    Two shapes carry it: a `profile` query parameter (most routers), and the path
+    `/api/profiles/<name>/...` (the profiles router). Anything else is unscoped.
+
+    The aggregated-listing routes serve many profiles at once and filter rows
+    themselves (`sessions`, `sessions/sidebar`, `sessions/pull-requests`,
+    `projects/tree`), so their path segments are route names, not profile grabs
+    - treating them as profiles 403s every sidebar refresh for every non-admin.
+    Every other non-profile segment still resolves to its name and is denied
+    downstream (fail closed); genuinely foreign profiles are unaffected.
+    """
+    if query_profile:
+        return str(query_profile).strip()
+    prefix = "/api/profiles/"
+    if not path.startswith(prefix):
+        return ""
+    rest = path[len(prefix):]
+    if not rest:
+        return ""
+    if rest == "sessions" or rest.startswith("sessions/") or rest == "projects/tree":
+        return ""
+    name = rest.split("/", 1)[0]
+    if name and name != "active":
+        return name
+    return ""

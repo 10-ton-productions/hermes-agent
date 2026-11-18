@@ -1,0 +1,47 @@
+services:
+  ff-hermes:
+    image: nousresearch/hermes-agent@sha256:eaa1c0b93eea54dadb8b072ffaffd569f93af444eacc2f3a0a2a9cca6932792b
+    restart: unless-stopped
+    entrypoint: ["/opt/hermes/docker/entrypoint-dispatch.sh"]
+    command: ["dashboard", "--host", "0.0.0.0", "--no-open"]
+    ports:
+      # loopback only — the public door is Traefik/TLS, never the raw port
+      - "127.0.0.1:${PUBLIC_PORT}:9119"
+    environment:
+      TZ: America/Denver
+      HERMES_HOME: /opt/data
+      HERMES_UID: "99"
+      HERMES_GID: "100"
+      HERMES_WRITE_SAFE_ROOT: /opt/data
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PLAYWRIGHT_BROWSERS_PATH: /opt/hermes/.playwright
+      npm_config_install_links: "false"
+      HERMES_WEB_DIST: /opt/hermes/hermes_cli/web_dist
+      HERMES_TUI_DIR: /opt/hermes/ui-tui
+      # inference: the 10 Ton gateway (chat + media), NOT a vendor
+      HERMES_INFERENCE_PROVIDER: custom
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+    volumes:
+      - ./data:/opt/data
+      # Login page: OIDC renders first, password form labeled admin-only.
+      # Durable across container recreate + image pull. Revert = remove this line.
+      - ./login_page.py.patched:/opt/hermes/hermes_cli/dashboard_auth/login_page.py:ro
+      # Force SSO to re-prompt: Zitadel otherwise silently reuses its session cookie
+      # and signs in whoever is already logged into the IdP. Revert = remove this line.
+      - ./_shared.py.patched:/opt/hermes/plugins/dashboard_auth/_shared.py:ro
+    labels:
+      - traefik.enable=true
+      # router A — works today on the VPS hostname
+      - traefik.http.routers.ff-hermes-srv.rule=Host(`ff-hermes.srv1713099.hstgr.cloud`)
+      - traefik.http.routers.ff-hermes-srv.entrypoints=websecure
+      - traefik.http.routers.ff-hermes-srv.tls.certresolver=letsencrypt
+      - traefik.http.routers.ff-hermes-srv.service=ff-hermes-svc
+      # router B — the real hostname, activates when DNS exists
+      - traefik.http.routers.ff-hermes-prod.rule=Host(`hermes.frameforge.ai`)
+      - traefik.http.routers.ff-hermes-prod.entrypoints=websecure
+      - traefik.http.routers.ff-hermes-prod.tls.certresolver=letsencrypt
+      - traefik.http.routers.ff-hermes-prod.service=ff-hermes-svc
+      # one shared service
+      - traefik.http.services.ff-hermes-svc.loadbalancer.server.port=9119
