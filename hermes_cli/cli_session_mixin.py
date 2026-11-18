@@ -15,6 +15,7 @@ import sys
 from agent.i18n import t
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
+from hermes_cli.cli_auth_identity import current_cli_auth_user_id
 from pathlib import Path
 from rich.console import Console
 from rich.markup import escape as _escape
@@ -636,7 +637,9 @@ class CLISessionMixin:
                         model=self.model,
                         model_config={
                             "max_iterations": self.max_turns, "reasoning_config": self.reasoning_config,
-                        })
+                        },
+                        user_id=current_cli_auth_user_id(),
+                    )
                     self.agent._session_db_created = True
                 if title:
                     title = _apply_new_session_title(self, title)

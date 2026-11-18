@@ -37,6 +37,7 @@ from hermes_cli.cli_commands_session_tools import (
     _dim_line, _gt, _lines, _pr, _probe, _rollback_kept, _save, _say_block, _shlex_args, _t, _tn)
 from hermes_cli.cli_session_switch import (
     _end_current_session, _sync_agent_to_session)
+from hermes_cli.cli_auth_identity import current_cli_auth_user_id
 from hermes_cli.browser_connect import (
     DEFAULT_BROWSER_CDP_URL, discover_local_cdp_url, find_free_debug_port, is_browser_debug_ready,
     launch_chrome_debug, local_port_in_use, manual_chrome_debug_command)
@@ -781,7 +782,9 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
                 session_id=new_session_id, source=os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=self.model, parent_session_id=parent_session_id, system_prompt=parent_prompt or None,
                 model_config=with_session_yolo({"max_iterations": self.max_turns, "reasoning_config":
-                                                self.reasoning_config, "_branched_from": parent_session_id}, parent_session_id))
+                                                self.reasoning_config, "_branched_from": parent_session_id}, parent_session_id),
+                user_id=current_cli_auth_user_id(),
+            )
         except Exception as e:
             return _cp(f"  {_gt('branch.create_failed', error=e)}")
         _end_current_session(self, "branched")
