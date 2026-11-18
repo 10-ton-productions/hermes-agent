@@ -929,7 +929,20 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
                 config=self.config,
                 # Writer identity: a re-claim by this process replaces its own entry.
                 # See #94595.
-                metadata={"live_session_id": str(self.session_id)},
+                metadata={
+                    "live_session_id": str(self.session_id),
+                    # AUTOMATED TURN MARKER (2026-10-20, t20261020-0165). A one-shot/quiet turn
+                    # (`-q`/`-Q`, which is how the fleet dispatcher delivers a queue row) is
+                    # automation, not a human waiting at a prompt. Stamping it lets an interactive
+                    # claim preempt it instead of being refused with the operator's
+                    # "chat is open somewhere else" wall -- the P1 where the fleet's own delivery
+                    # mechanism locked the operator out of the fleet for 29 minutes.
+                    # NOT bot_live_delivery_consumer: that key means "drain my mailbox" and a
+                    # one-shot turn has no poller, so later deliveries would be silently lost.
+                    "automated_delivery_turn": True,
+                } if os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1" else {
+                    "live_session_id": str(self.session_id),
+                },
             )
         except Exception as exc:
             logger.warning("Failed to claim active session slot: %s", exc)
