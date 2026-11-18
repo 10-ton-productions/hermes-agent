@@ -176,7 +176,10 @@ def _canonical_session_row(persistence, profile_path):
         started = row.started_at or 0
         return {
             "id": session_id, "resolved_id": tip, "root_title": row.title or "",
-            "title": tip_row.title or "", "preview": _latest_message_preview(persistence, tip),
+            "title": tip_row.title or "",
+            # PRIVACY (2026-10-21): the canonical row is one person's chat; its newest message
+            # must never ride a card other people can see. Title/time/count only.
+            "preview": "",
             "started_at": tip_row.started_at or started,
             "last_active": tip_row.last_activity_at or tip_row.started_at or started,
             "message_count": tip_row.message_count or 0, **_display_count_field(persistence, tip)}
@@ -209,7 +212,9 @@ def _latest_profile_session_rows(persistence):
                               "title": title, "last_active": last_active}
             elif human is None:  # rosters want "where the conversation IS": prefer the newest text
                 human = {"id": s.session_id, "title": title,
-                         "preview": _latest_message_preview(persistence, s.session_id) or entry.preview,
+                         # PRIVACY (2026-10-21): a roster row is visible to everyone the profile
+                         # is shared with, so it may not carry another person's message text.
+                         "preview": "",
                          "started_at": s.started_at or 0, "last_active": last_active,
                          "message_count": s.message_count or 0,
                          **_display_count_field(persistence, s.session_id)}
