@@ -84,7 +84,8 @@ def _reference_at(text: str, pos: int) -> bool:
 # regex whitespace class right after the colon is this pattern's own source, not a header.
 _AUTH_SCHEME_WORD = r"(?:bearer|basic|bot|token|digest|negotiate|ntlm|oauth)(?=[`)\],.;:!?]*(?:[\s\"']|$))"
 _AUTH_HEADER_RE = re.compile(
-    rf"((?:Proxy-)?Authorization:\s*)(?!\\s[*+?])(`?[A-Za-z][\w.+-]*\s+)?(?!{_AUTH_SCHEME_WORD})([^\s\"']+)",
+    # 10 Ton: also a JSON/dict key ("Authorization": "Bearer ..."), which the bare form missed.
+    rf"((?:Proxy-)?Authorization[\"']?:\s*[\"']?)(?!\\s[*+?])(`?[A-Za-z][\w.+-]*\s+)?(?!{_AUTH_SCHEME_WORD})([^\s\"']+)",
     re.IGNORECASE)
 
 # Gate for _AUTH_HEADER_RE: the header-name substring in ANY casing. A mixed-case
