@@ -1,0 +1,24 @@
+[Unit]
+Description=hermes-agent-10ton overlay-build runner (ephemeral, one job per start)
+After=network-online.target docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=hermes-ci
+Group=hermes-ci
+SupplementaryGroups=docker
+ExecStartPre=+/opt/hermes-ci-runner/reset.sh
+ExecStart=/bin/sh -c 'cd /var/lib/hermes-ci/runner && exec ./run.sh --jitconfig "$(cat .jit)"'
+Environment=HOME=/var/lib/hermes-ci/home
+Restart=always
+RestartSec=20
+CPUQuota=100%
+MemoryMax=2G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hermes-ci
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
