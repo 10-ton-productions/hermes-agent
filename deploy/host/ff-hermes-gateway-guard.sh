@@ -17,6 +17,7 @@
 #   PermissionError: [Errno 13] Permission denied: '/opt/data/logs/gateway.log'
 # which is exactly the silent failure that hid this outage.
 
+[ -e /run/ff-hermes-switch.lock ] && exit 0   # deploy/switch.sh or rollback.sh is mid-change
 set -u
 
 CONTAINER=ff-hermes-ff-hermes-1
