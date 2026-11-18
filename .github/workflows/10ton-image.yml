@@ -1,0 +1,29 @@
+# 10 Ton: build the Hermes overlay image on production's narrow-scope runner.
+# The runner (label hermes-overlay) does ONLY this build: upstream release image pinned by digest +
+# this branch's patched files (deploy/build.sh). The image lands in production's docker; deploying it
+# stays a manual, announced step (deploy/switch.sh). Upstream's CI workflows are removed on this branch.
+name: 10ton image
+on:
+  push:
+    branches: [10ton/main]
+    paths-ignore: ['deploy/history/**', 'deploy/snapshots/**', '**.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: 10ton-image
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: [self-hosted, linux, x64, hermes-overlay]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: fetch upstream tag
+        run: |
+          source deploy/upstream.env
+          git fetch --no-tags https://github.com/NousResearch/hermes-agent.git "refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
+      - name: build overlay image
+        run: deploy/build.sh | tee -a "$GITHUB_STEP_SUMMARY"
