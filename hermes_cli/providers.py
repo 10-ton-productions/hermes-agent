@@ -497,6 +497,12 @@ def determine_api_mode(provider: str, base_url: str = "", model: str = "") -> st
     mandated = host_mandated_api_mode(base_url)
     if mandated is not None:
         return mandated
+    # House gateways speak chat completions under OpenAI-compatible provider
+    # names: the generic overlay declares the Responses wire, which is right
+    # for api.openai.com and wrong for every compatible router (ours answers
+    # chat completions only). Scope the declaration to official hosts.
+    if (provider or "").strip().lower() in {"openai", "openai-api"} and not is_official_openai_host(base_url or ""):
+        return "chat_completions"
     if (provider or "").strip().lower() in {"nous", "nous-portal", "nousresearch"}:
         return nous_api_mode(model)
     pdef = get_provider(provider)
