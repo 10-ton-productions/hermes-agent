@@ -21,6 +21,6 @@ json.dump(d, open(p, "w"), indent=2)
 print(f"paused {n} cron jobs in {p}")
 PY
 done
-left=$(grep -rhoE '^(SLACK|TELEGRAM)[A-Z_]*=.+' --include=.env "$D" 2>/dev/null | wc -l)
+left=$( (grep -rhoE '^(SLACK|TELEGRAM)[A-Z_]*=.+' --include=.env "$D" 2>/dev/null || true) | wc -l)
 echo "messaging tokens left: $left"
 [ "$left" = 0 ]
