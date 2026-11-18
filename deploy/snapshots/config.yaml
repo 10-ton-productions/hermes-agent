@@ -1,0 +1,185 @@
+dashboard:
+  public_url: https://hermes.10ton.com
+  oauth:
+    google:
+      client_id: 547726818669-5ve0a14v3u2cfp2h0m62pceav8sule03.apps.googleusercontent.com
+      client_secret: <redacted: live value in /opt/data/config.yaml>
+      scopes: openid profile email
+      allowed_emails: austin@10ton.com,dustin@10ton.com,kaysonspringer@gmail.com,shawn@slapboxmedia.co,mace@slapboxmedia.co,trusted_proxies:,- 172.16.13.0/24,- 172.16.4.0/24,- 172.16.6.0/24,- 172.16.11.0/24,kelly@10ton.com
+  trusted_proxies:
+  - 172.16.13.0/24
+  - 172.16.4.0/24
+  - 172.16.6.0/24
+  - 172.16.11.0/24
+model:
+  provider: anthropic
+  default: claude-haiku-5-5
+  context_length: 1000000
+  max_tokens: 16384
+fallback_model:
+- provider: ollama-cloud
+  model: deepseek-v4.1-flash:1017
+- provider: gemini
+  model: gemini-3.8-flash
+mcp_servers:
+  gbrain:
+    url: https://gbrain.10ton.com/mcp
+    connect_timeout: 30.0
+    headers:
+      Authorization: Bearer <redacted>
+    enabled: true
+  frameio:
+    url: https://mcp.frame.io/v1/mcp
+    auth: oauth
+    connect_timeout: 45
+    oauth:
+      timeout: 1800
+  figma:
+    url: https://mcp.figma.com/mcp
+    auth: oauth
+    connect_timeout: 45
+    oauth:
+      timeout: 1800
+  plane:
+    url: https://plane-mcp.10ton.com/http/api-key/mcp
+    headers:
+      Authorization: Bearer ${PLANE_API_TOKEN}
+      X-Workspace-slug: 10-ton-productions
+    connect_timeout: 30
+    enabled: true
+terminal:
+  cwd: /opt/data
+command_allowlist:
+- script execution via heredoc
+_config_version: 45
+custom_providers:
+- name: BytePlus Ark
+  base_url: https://ark.ap-southeast.bytepluses.com/api/v3
+  key_env: ARK_API_KEY
+  models:
+    seedream-4-0-250828: {}
+    dreamina-seedance-2-5-260628: {}
+- name: OpenAI Direct
+  base_url: https://api.openai.com/v1
+  key_env: OPENAI_UPSTREAM_KEY
+  models:
+    gpt-4.1: {}
+    gpt-4.1-mini: {}
+    gpt-4o: {}
+    gpt-4o-mini: {}
+- name: Google Gemini
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai
+  key_env: GEMINI_API_KEY
+  models:
+    gemini-2.5-flash: {}
+    gemini-2.5-pro: {}
+    gemini-flash-latest: {}
+- name: OpenRouter Company
+  base_url: https://openrouter.ai/api/v1
+  key_env: OPENROUTER_COMPANY_KEY
+  models:
+    deepseek/deepseek-v4.1-flash: &id001 {}
+    anthropic/claude-opus-5.5: &id002 {}
+    anthropic/claude-haiku-5.5: &id003 {}
+- name: OpenRouter Dustin
+  base_url: https://openrouter.ai/api/v1
+  key_env: OPENROUTER_DUSTIN_KEY
+  models:
+    deepseek/deepseek-v4.1-flash: *id001
+    anthropic/claude-opus-5.5: *id002
+    anthropic/claude-haiku-5.5: *id003
+- name: OpenRouter Bots
+  base_url: https://openrouter.ai/api/v1
+  key_env: OPENROUTER_BOTS_KEY
+  models:
+    deepseek/deepseek-v4.1-flash: *id001
+    anthropic/claude-opus-5.5: *id002
+    anthropic/claude-haiku-5.5: *id003
+- name: OpenRouter Kayson
+  base_url: https://openrouter.ai/api/v1
+  key_env: OPENROUTER_KAYSON_KEY
+  models:
+    deepseek/deepseek-v4.1-flash: *id001
+    anthropic/claude-opus-5.5: *id002
+    anthropic/claude-haiku-5.5: *id003
+plugins:
+  enabled:
+  - hh-anim-lane
+  - google-oidc
+  - hh-board-layout
+  - atc
+hooks:
+  pre_tool_call:
+  - command: /opt/data/bin/ff-guard-secrets.py
+    matcher: terminal|execute_code|read_file|process_manage
+    timeout: 5
+    fail_closed: true
+  - command: /opt/data/bin/ff-fire-gate.py
+    matcher: terminal|execute_code|process_manage
+    timeout: 10
+    fail_closed: true
+  - command: /opt/data/bin/ff-write-truncation-gate.py
+    matcher: write_file|patch|skill_manage
+    timeout: 10
+    fail_closed: true
+  - command: /opt/data/claude-skills/_hooks/hermes_guard.py
+    matcher: terminal|execute_code|process_manage
+    timeout: 5
+    fail_closed: false
+onboarding:
+  seen:
+    busy_input_prompt: true
+    tool_progress_prompt: true
+gateway:
+  multiplex_profiles: true
+display:
+  busy_ack_enabled: false
+  background_process_notifications: 'off'
+  memory_notifications: 'off'
+  platforms:
+    slack:
+      reply_in_thread: false
+      dm_top_level_threads_as_sessions: false
+      tool_progress: false
+      busy_ack_detail: false
+  suppress_warning_notifications: true
+background_review:
+  enabled: false
+platforms:
+  slack:
+    extra:
+      reply_in_thread: true
+      dm_top_level_threads_as_sessions: false
+      gateway_restart_notification: false
+    reply_in_thread: false
+    dm_top_level_threads_as_sessions: false
+    typing_indicator: false
+    tool_progress: 'off'
+    background_process_notifications: 'off'
+    enabled: false
+approvals:
+  mode: 'off'
+tools:
+  tool_search:
+    defer: []
+    enabled: 'off'
+skills:
+  auto_load:
+  - ff-first-frame-and-shot
+  - ff-animation-card
+  - hh-house-motion-standard
+  external_dirs:
+  - /opt/data/claude-skills/production-toolkit/skills
+  - /opt/data/claude-skills/dev-kit-core/skills
+memory:
+  memory_char_limit: 24000
+  user_char_limit: 10000
+timeouts:
+  mcp:
+    tool_call: 60
+agent:
+  reasoning_effort: ultra
+compression:
+  proactive_prune_tokens: 60000
+  micro_compact: true
+  threshold_tokens: 80000

@@ -1,0 +1,6 @@
+25 3 * * * /usr/bin/systemd-run --quiet --collect --scope --slice=batch.slice nice -n 19 ionice -c3 /root/backup-ff-hermes-stream.sh >/dev/null 2>>/var/log/ff/backup-ff-hermes.log
+*/5 * * * * chown -R 99:100 /docker/ff-hermes/data/logs # ff-hermes-logs-guard
+# disabled 2026-10-24, backup-ff-hermes.sh offloads itself: 45 4 * * * /usr/local/bin/rclone copy /root/backups/ff-hermes r2-ff:frame-forge-backup/infra-backups/ff-hermes --include "*.zip" --log-file /var/log/ff/state-offsite.log --log-level INFO
+*/5 * * * * chown -R 99:100 /docker/ff-hermes/data/logs /docker/ff-hermes/data/lazy-packages 2>/dev/null # ff-perm-guard
+*/2 * * * * /usr/local/bin/ff-hermes-container-guard.sh >/dev/null 2>&1
+*/2 * * * * /docker/ff-hermes/data/state/hh-asset-db/deploy/export_ff_approvals.sh >> /var/log/ff/export-ff-approvals.log 2>&1
