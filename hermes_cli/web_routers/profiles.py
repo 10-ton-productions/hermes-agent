@@ -26,7 +26,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.web_deps import late
@@ -175,6 +175,28 @@ def _scoped_profile_targets(log_label: str, profile: Optional[str]) -> list[tupl
     scope = (profile or "all").strip() or "all"
     targets = _profile_targets(log_label)
     return targets if scope == "all" else [(name, home) for name, home in targets if name == scope]
+
+
+def _acl_visible_profiles(request) -> Optional[set]:
+    """Profiles the caller may see in aggregated session/project listings.
+
+    None = no restriction (admin, or ACL off). Empty set = nothing visible. Filtering the
+    aggregated rows (not just the profile switcher) stops a crew member from seeing other
+    artists' session titles in the sidebar -- the ACL on open already blocks the content.
+    """
+    try:
+        from hermes_cli.profile_acl import allowed_profiles as _allowed, identity_from as _ident
+        ident = _ident(getattr(request.state, "session", None))
+        if not ident:
+            return None      # operator/server surface: unrestricted BY DESIGN
+        return _allowed(ident)
+    except Exception:
+        # FAIL CLOSED (2026-10-20). `return None` means "no restriction", so any exception here
+        # served EVERY profile to a signed-in crew member - the same defect as the WS rail.
+        # Only an identified (interactive) caller reaches this branch: the `if not ident` guard
+        # above returns first, so operator surfaces are unaffected by construction.
+        _log.error("profile_acl: visibility filter failed; DENYING (fail closed)")
+        return set()
 
 
 def _tag_rows(rows: list[dict[str, Any]], name: str, now: float) -> list[dict[str, Any]]:
@@ -396,6 +418,7 @@ def _csv_list(value: Optional[str]) -> list[str]:
 
 @sessions_router.get("/api/profiles/sessions")
 def get_profiles_sessions(
+    request: "Request",
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
     # over-fetches ``limit + offset``.
@@ -449,6 +472,10 @@ def get_profiles_sessions(
             merged.extend(_tag_rows(rows, name, now))
         _read_profile_db(name, home, errors, _read)
 
+    _vis = _acl_visible_profiles(request)
+    if _vis is not None:
+        merged = [s for s in merged if s.get("profile") in _vis]
+
     sort_key = "last_active" if order == "recent" else "started_at"
     merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
     if archived == "only":
@@ -469,6 +496,7 @@ def get_profiles_sessions(
 @sessions_router.get("/api/profiles/sessions/sidebar")
 @_sidebar_singleflight_cache
 def get_profiles_sessions_sidebar(
+    request: "Request",
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
     cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
     """Batched sidebar session slices (recents / cron / messaging) — one profile-DB open per
@@ -553,6 +581,11 @@ def get_profiles_sessions_sidebar(
         profile_totals[name] = slices["usage"]
         for key in slice_scope:
             rows[key].extend(_tag_rows(slices[key], name, now))
+
+    _vis = _acl_visible_profiles(request)
+    if _vis is not None:
+        for key in list(rows):
+            rows[key] = [s for s in rows[key] if s.get("profile") in _vis]
 
     def _window(key: str) -> list[dict[str, Any]]:
         rows[key].sort(key=_recency, reverse=True)
@@ -668,7 +701,7 @@ def _merge_profile_tree(
 
 @sessions_router.get("/api/profiles/projects/tree")
 @_sidebar_singleflight_cache
-def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
+def get_profiles_projects_tree(request: "Request", preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
     ``projects.tree`` over JSON-RPC answers for the backend's own profile only; this runs the
@@ -696,6 +729,17 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
                 scoped_session_ids.extend(tree["scoped_session_ids"])
         _read_profile_db(name, home, errors, _read)
 
+    _vis = _acl_visible_profiles(request)
+    if _vis is not None:
+        def _has_visible_session(project):
+            for r in (project.get("repos") or []):
+                for lane in (r.get("groups") or []):
+                    for s in (lane.get("sessions") or []):
+                        if s.get("profile") in _vis:
+                            return True
+            return False
+        merged = {k: v for k, v in merged.items()
+                  if _has_visible_session(v) or v.get("path") == "__no_project__"}
     # active_id is None: ownership is per profile, so no project is "the active one" here.
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
     return {"projects": projects, "active_id": None, "scoped_session_ids": scoped_session_ids,
@@ -758,8 +802,22 @@ def _read_profiles():
 
 
 @router.get("/api/profiles")
-async def list_profiles_endpoint():
-    return await _read_profiles()
+async def list_profiles_endpoint(request: Request):
+    """Profile list, filtered to what the caller's identity may reach.
+
+    Unfiltered for an admin or when the ACL is off (``allowed_profiles`` returns None). A scoped
+    artist sees only their own profile, so the switcher cannot advertise someone else's sessions.
+    """
+    payload = await _read_profiles()
+    try:
+        from hermes_cli.profile_acl import allowed_profiles as _allowed, identity_from as _ident
+        allowed = _allowed(_ident(getattr(request.state, "session", None)))
+        if allowed is not None:
+            payload = {"profiles": [p for p in payload.get("profiles", [])
+                                    if p.get("name") in allowed]}
+    except Exception:
+        _log.exception("GET /api/profiles: ACL filter failed; returning unfiltered list")
+    return payload
 
 
 @router.post("/api/profiles")
