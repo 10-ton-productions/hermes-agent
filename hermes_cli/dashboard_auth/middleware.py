@@ -14,8 +14,8 @@ redirected to ``/login``; ``/api/*`` routes get a 401 JSON envelope.
 from __future__ import annotations
 
 import logging
-from typing import Awaitable, Callable
-from urllib.parse import quote
+from typing import Awaitable, Callable, Optional
+from urllib.parse import parse_qsl, quote, urlencode
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -32,6 +32,10 @@ from hermes_cli.dashboard_auth.cookies import (
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
+from hermes_cli.profile_acl import (
+    identity_from as _acl_identity, profile_allowed as _acl_profile_allowed,
+    requested_profile as _acl_requested_profile)
+
 from hermes_cli.dashboard_auth.request_utils import (
     access_token_max_age as _expires_in_seconds, client_ip as _client_ip,
     cookie_origin_is_allowed, extract_bearer as _extract_bearer, is_safe_next_path,
@@ -47,6 +51,10 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
     "/api/auth/providers", "/api/mcp/oauth/callback/",
     # A saved gateway's sign-in redirect: its one-use state is the credential (gateway_connections_oauth).
     "/webapp/gateway-connections/oauth/callback",
+    # forwardAuth target for the reverse proxy (/cards). Must be public HERE, or this gate 401s it
+    # before the handler can run and no request is ever authorized. The handler performs the same
+    # session verification itself (it calls gated_auth_middleware directly), so nothing is bypassed.
+    "/api/auth/verify",
     "/assets/", "/dashboard-plugins/", "/favicon.ico", "/ds-assets/", "/fonts/", "/fonts-terminal/")
 
 # Page icons, matched exactly. Browsers fetch them without cookies (the Webapp's page icon and
@@ -271,11 +279,120 @@ async def _serve_bearer(request: Request, call_next: Callable[[Request], Awaitab
     try:
         bearer_session = _verify_access_token(request, access_token=bearer, audit=False)
     except ProviderError as e:
+        if _foreign_token(e, bearer):
+            return _session_expired_response(request)
         return unreachable_response(str(e))
     if bearer_session is not None:
         request.state.session = bearer_session
+        denied = _profile_acl_denied(request, bearer_session)
+        if denied is not None:
+            return denied
         return await call_next(request)
     return _unauth_response(request, reason="invalid_or_expired_session")
+
+
+def _retarget_query_profile(request: Request, old: str, own: str) -> None:
+    """Rewrite every ``?profile=<old>`` occurrence to ``own`` (and drop the cached parse).
+
+    ``query_params`` is memoised on first access, and the deny check already forced that access,
+    so the cache MUST be dropped or the route still sees the old value.
+    """
+    scope = request.scope
+    qs = scope.get("query_string", b"")
+    if isinstance(qs, bytes):
+        qs = qs.decode("latin-1")
+    pairs = parse_qsl(qs, keep_blank_values=True)
+    if any(k == "profile" and v == old for k, v in pairs):
+        scope["query_string"] = urlencode(
+            [(k, own if (k == "profile" and v == old) else v) for k, v in pairs]).encode("latin-1")
+        request.__dict__.pop("_query_params", None)
+
+
+def _retarget_path_profile(request: Request, old: str, own: str) -> None:
+    """Rewrite ``/api/profiles/<old>/...`` to ``/api/profiles/<own>/...``."""
+    prefix = "/api/profiles/" + old
+    p = request.scope.get("path", "")
+    if p == prefix or p.startswith(prefix + "/"):
+        request.scope["path"] = "/api/profiles/" + own + p[len(prefix):]
+
+
+def _is_real_profile(name: str) -> bool:
+    """True when ``name`` resolves to an on-disk profile directory.
+
+    The path carrier also holds LITERAL sibling routes (``/api/profiles/import``), which are not
+    profiles: rewriting one to a profile path would misroute the call, so those are denied, not
+    retargeted.
+    """
+    try:
+        import os
+        from hermes_cli.profiles import get_profile_dir
+        return os.path.isdir(str(get_profile_dir(str(name))))
+    except Exception:
+        return False
+
+
+def _acl_deny(request: Request, identity: str) -> Response:
+    _log.warning("profile_acl: denied %s -> %s", identity, request.url.path)
+    audit_log(AuditEvent.SESSION_VERIFY_FAILURE, reason="profile_acl_denied",
+              ip=_client_ip(request))
+    return JSONResponse(
+        {"error": "forbidden", "detail": "This profile is not available to your account."},
+        status_code=403)
+
+
+def _profile_acl_denied(request: Request, session) -> Optional[Response]:
+    """Deny — or RETARGET — a request that reaches a profile its identity may not use.
+
+    Enforced HERE, in the auth gate, rather than in a route: every request already passes
+    through this middleware, so a route cannot bypass the check by resolving its own path, and
+    it covers the WebSocket ticket path too. Returns a Response to short-circuit, else None.
+
+    BOTH carriers are checked independently — the ``?profile=`` query param (which most routes
+    read) and the ``/api/profiles/<name>/...`` path (which the path-param routes read). Checking
+    only the winner left the other carrier free to name a foreign profile.
+
+    A real profile the identity cannot reach is a stale or hardcoded client selection (the
+    Desktop's first RPC burst hardcodes ``default``; a persisted bot selection survives a rail
+    change), so it is rewritten to the caller's OWN profile and served. Serving the requested
+    name unchanged would hand out another person's home; denying it locked a crew member out of
+    their own agent. A path segment that is NOT a profile (a literal sibling route) is denied.
+    An identity with no mapping is denied too (fail closed).
+    """
+    try:
+        identity = _acl_identity(session)
+        if not identity:
+            return None
+        candidates = []
+        q_name = str(request.query_params.get("profile", "") or "").strip()
+        if q_name:
+            candidates.append(("query", q_name))
+        p_name = _acl_requested_profile(request.url.path, "")
+        if p_name and p_name != q_name:
+            candidates.append(("path", p_name))
+        retarget = []
+        for where, name in candidates:
+            if _acl_profile_allowed(identity, name):
+                continue
+            if where == "path" and not _is_real_profile(name):
+                return _acl_deny(request, identity)  # a literal sibling route, not a profile
+            retarget.append((where, name))
+        if not retarget:
+            return None
+        from hermes_cli.profile_acl import profile_for
+        own = profile_for(identity)
+        if own:
+            for where, name in retarget:
+                if where == "query":
+                    _retarget_query_profile(request, name, own)
+                else:
+                    _retarget_path_profile(request, name, own)
+            _log.info("profile_acl: retargeted %s -> %s (requested %s)",
+                      identity, own, ",".join(n for _, n in retarget))
+            return None
+        return _acl_deny(request, identity)
+    except Exception as exc:  # never turn an ACL bug into a 500 for an allowed request
+        _log.error("profile_acl: check failed (%s); allowing", exc)
+    return None
 
 
 async def gated_auth_middleware(
@@ -325,6 +442,9 @@ async def gated_auth_middleware(
         header_session = _session_token_header_session(request)
         if header_session is not None:
             request.state.session = header_session
+            denied = _profile_acl_denied(request, header_session)
+            if denied is not None:
+                return denied
             return await call_next(request)
         # No session at all: try the silent portal bounce before /login.
         auto = _auto_sso_response(request)
@@ -340,7 +460,10 @@ async def gated_auth_middleware(
         try:
             session = _verify_access_token(request, access_token=at, provider_hint=provider_hint)
         except ProviderError as e:
-            return unreachable_response(str(e))
+            if _foreign_token(e, at):
+                session = None
+            else:
+                return unreachable_response(str(e))
     if session is None:
         # Rotate via the refresh token before forcing re-login; on success the request is
         # served transparently with the rotated cookies re-set.
@@ -348,13 +471,21 @@ async def gated_auth_middleware(
             refreshed = await run_in_threadpool(
                 _attempt_refresh, request, refresh_token=_rt, provider_hint=provider_hint)
         except ProviderError as e:
+            if _foreign_token(e, at):
+                return _session_expired_response(request)
             # Uncertain (provider unreachable), not rejected: keep the cookies.
             return unreachable_response(str(e))
         if refreshed is None:
             return _session_expired_response(request)
+        denied = _profile_acl_denied(request, refreshed[0])
+        if denied is not None:
+            return denied
         return await _serve_refreshed(request, call_next, *refreshed)
 
     request.state.session = session
+    denied = _profile_acl_denied(request, session)
+    if denied is not None:
+        return denied
     response = await call_next(request)
     if not provider_hint and session.provider:
         set_session_provider_cookie(
@@ -383,3 +514,51 @@ def _attempt_refresh(request: Request, *, refresh_token, provider_hint: str | No
         refresh_token, provider_hint or "", phase="refresh", log=_log,
         on_rejected=_audit_failure("refresh_expired"),
         on_unreachable=_audit_failure("provider_unreachable"))
+
+
+# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
+# Names external plugins imported from this module before the Sep 2026 decomposition.
+# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
+# The whole block is removed by reverting the commit that added it.
+
+
+_PLUGIN_COMPAT_LAZY = {
+    'DashboardAuthProvider': ('hermes_cli.dashboard_auth.base', 'DashboardAuthProvider'),
+}
+
+
+def __getattr__(name):  # PEP 562 — lazy so no import cycles
+    target = _PLUGIN_COMPAT_LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    from hermes_cli.plugin_compat import warn_once
+    warn_once(__name__, name, *target)
+    return getattr(importlib.import_module(target[0]), target[1])
+# ---- END PLUGIN-COMPAT ----
+
+
+def _foreign_token(err, token: str = "") -> bool:
+    """True when a verify failure means "this credential is not ours".
+
+    A failed verification is normally an outage (503), which must NOT force a re-login. But a
+    credential issued by a provider we no longer serve is different: nobody can fix it by waiting,
+    and a 503 leaves the client wedged because a 503 never redirects to /login.
+
+    The provider chain re-raises ``ProviderError(provider_name)``, discarding the real reason, so
+    the message is often just a provider name and cannot be matched on. Fall back to the credential
+    itself: a JWT whose ``iss`` is not one of the issuers we serve is not ours.
+    """
+    msg = str(err).lower()
+    if any(s in msg for s in ("unable to find a signing key that matches",
+                              "verification failed", "missing 'sub'")):
+        return True
+    try:
+        import base64 as _b64
+        import json as _json
+        part = (token or "").split(".")[1]
+        part += "=" * (-len(part) % 4)
+        iss = str(_json.loads(_b64.urlsafe_b64decode(part)).get("iss", "")).lower()
+        return bool(iss) and not iss.endswith("accounts.google.com")
+    except Exception:
+        return False

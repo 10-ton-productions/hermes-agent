@@ -146,7 +146,7 @@ def pkce_login_start(authorize_url: str, *, client_id: str, scope: str, redirect
     params = {
         "response_type": "code", "client_id": client_id, "redirect_uri": redirect_uri, "scope": scope, "state": state,
         "code_challenge": b64url_no_pad(hashlib.sha256(code_verifier.encode("ascii")).digest()),
-        "code_challenge_method": "S256"}
+        "code_challenge_method": "S256", "prompt": "login"}
     return LoginStart(
         redirect_url=f"{authorize_url}?{urllib.parse.urlencode(params)}",
         cookie_payload={"hermes_session_pkce": f"state={state};verifier={code_verifier}"})
