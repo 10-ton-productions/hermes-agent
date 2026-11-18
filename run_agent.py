@@ -199,6 +199,26 @@ def _pool_may_recover_from_rate_limit(pool) -> bool:
     return pool is not None and pool.has_available() and len(pool.entries()) > 1
 
 
+
+def _cli_identity_for_source(source):
+    """Human attribution for CLI-originated sessions (t20261021-0240).
+
+    The initial session row is written here with ``user_id=getattr(self, "_user_id", None)``, and a
+    terminal launch never sets ``_user_id`` — so every ``hermes -p <person> chat`` row landed NULL even
+    though ``sessions.user_id`` already names people on the desktop/tui paths. Derive the identity for
+    the CLI transports only: cron, gateway, desktop and tui rows keep their own sources and their own
+    producers. Returns None for bot profiles, which is an already-shipped state.
+
+    Never raises: an exception here would break session creation and therefore every CLI turn.
+    """
+    try:
+        if source not in ("cli", "oneshot"):
+            return None
+        from hermes_cli.cli_auth_identity import current_cli_auth_user_id
+        return current_cli_auth_user_id()
+    except Exception:
+        return None
+
 class _StreamErrorEvent(Exception):
     """Provider error synthesized from a standalone Responses ``type=error`` SSE frame (Codex-style backends).
 
@@ -344,7 +364,7 @@ class AIAgent(
             row = dict(
                 session_id=self.session_id, source=source, model=self.model,
                 model_config=self._session_row_model_config(), system_prompt=self._cached_system_prompt,
-                user_id=getattr(self, "_user_id", None), session_key=getattr(self, "_gateway_session_key", None),
+                user_id=getattr(self, "_user_id", None) or _cli_identity_for_source(source), session_key=getattr(self, "_gateway_session_key", None),
                 chat_id=getattr(self, "_chat_id", None), chat_type=getattr(self, "_chat_type", None),
                 thread_id=getattr(self, "_thread_id", None),
                 display_name=getattr(self, "_chat_name", None) or getattr(self, "_user_name", None),
