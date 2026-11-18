@@ -1,0 +1,47 @@
+# ff-hermes on srv1713099 — build, stage, switch, roll back
+
+Branch `10ton/main` = upstream release tag (see `upstream.env`) + 10 Ton patch commits + `deploy/`.
+The image is the upstream release image, pinned by digest, with the patched files copied in
+(`build.sh`). Nothing is bind-mounted over `/opt/hermes` any more.
+
+## Patch series (rebased onto v0.23.2 on 2026-11-18)
+
+Kept (one commit each, reason in the commit body):
+- dashboard-auth: SSO first, `prompt=login`, `/api/auth/verify` forwardAuth for `/cards`, foreign-issuer → re-login, profile ACL in the auth gate (now also on the session-token header path new in v0.23)
+- profiles: per-user profile ACL (`hermes_cli/profile_acl.py`, map `/opt/data/crew-profile-map.json`)
+- sessions: session privacy as one router dependency; no message previews on shared cards
+- state: per-owner unique session titles (index `idx_sessions_title_owner_unique`; upstream's v0.23 duplicate-title repair is scoped per owner)
+- redact: `"Authorization": "Bearer …"` written as a JSON key (upstream v0.23.2 still leaks it)
+- cli: CLI-created sessions attributed to the signed-in person
+- active-sessions: a human claim preempts an automated one-shot turn
+- providers: OpenAI-compatible routers use chat completions
+- skills: `find_all_skills(include_editorial=)` (upstream api_server passes it; signature lacks it)
+- profiles: sidebar cache keyed by the caller's visible profiles (new; v0.23 added the cache)
+
+Dropped (upstream v0.23.2 covers them):
+- bot_mode_dm truncation refusal / lane-busy / refusal receipts → compression markers are refused at the tool-dispatch boundary (`agent/tool_dispatch_helpers.py`), and DM delivery is now an async hand-off with a chain gate
+- anthropic `sk-ant-usr-` keys → upstream #133856
+- v0.22 client compat shims (`confirm_deep_truncate`, `idempotency_key`) → declared upstream
+
+Known upstream divergence: tests that name `idx_sessions_title_unique` fail by design.
+
+## Build
+
+```
+deploy/build.sh            # prints the tag and image id
+```
+
+## Staging
+
+```
+sudo rsync … /docker/ff-hermes/data/ /home/claude/hermes-staging/data/   # see "staging copy" below
+sudo deploy/staging-prepare.sh /home/claude/hermes-staging/data          # blank messaging tokens, pause cron
+sudo HERMES_IMAGE=<tag> docker compose -p ff-hermes-staging --env-file /docker/ff-hermes/.env \
+  -f deploy/compose/docker-compose.staging.yml up -d
+```
+
+## Switch-over and rollback
+
+See the gbrain handoff `projects/infra/handoffs/hermes-upgrade` for the exact commands used, the
+state.db copy path and the old image digest. Rollback restores `compose/docker-compose.v0.21.4.yml`
+(with the `.patched` files still in `/docker/ff-hermes`) and the pre-switch `state.db` copy.
