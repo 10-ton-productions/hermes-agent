@@ -1,0 +1,42 @@
+{
+  "enabled": true,
+  "admin_emails": [
+    "dustin@10ton.com"
+  ],
+  "admin_user_ids": [
+    "393355323572291843",
+    "dustin"
+  ],
+  "shared_profiles": [
+    "alfred",
+    "animation",
+    "animation-qc",
+    "cleanup",
+    "first-frame",
+    "first-frame-qc",
+    "librarian",
+    "qc",
+    "scene-runner"
+  ],
+  "grants": {},
+  "atc_viewers": [
+    "austin@10ton.com",
+    "kelly@10ton.com"
+  ],
+  "map": {
+    "austin@10ton.com": "austin",
+    "393358032504883459": "austin",
+    "kaysonspringer@gmail.com": "kayson",
+    "393966385295788291": "kayson",
+    "mace@slapboxmedia.co": "mace",
+    "393358034182605059": "mace",
+    "shawn@slapboxmedia.co": "shawn",
+    "393358035893881091": "shawn",
+    "111015552396306507885": "austin",
+    "117586086596268222278": "kayson",
+    "117586086596226822278": "kayson",
+    "ai.team@10ton.com": "first-frame",
+    "kelly@10ton.com": "kelly",
+    "agent-viewer@agent.frameforge": "agent-viewer"
+  }
+}
