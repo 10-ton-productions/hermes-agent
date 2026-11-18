@@ -472,6 +472,73 @@ def _profile_home(profile: str | None) -> Path | None:
 _served_profile_homes: set[Path] = set()
 
 
+# ``profiles.*`` RPCs that act on a profile through their ``name`` param instead of ``profile``.
+# The profile= check alone would let a crew member describe (read the SOUL of) and configure
+# (OVERWRITE the SOUL / model / skills of) another artist's profile.
+_PROFILE_NAMED_METHODS = frozenset({
+    "profiles.describe", "profiles.configure", "profiles.set_asset",
+    "profiles.get_asset", "profiles.remember_onboarding",
+})
+
+
+def _acl_denied_ws(rid, params):
+    """Deny a WS/RPC call that reaches a profile its login may not use.
+
+    Enforced in ``_profile_scoped`` because that wrapper ALREADY wraps every profile-scoped RPC
+    (see ``HandlerRegistry.install``), and the connection's ``auth_identity`` is the sole identity
+    authority here - a client cannot supply it through RPC params. Returns an error response dict
+    to short-circuit, else None.
+
+    Skipped when there is no interactive login (stdio, internal credential, legacy token): those
+    transports are operator/server surfaces, and the HTTP gate is authoritative for browsers.
+
+    Two additions over the first cut (2026-10-14), both mirrors of the HTTP gate:
+      * ANY profile the caller cannot reach is RETARGETED to the caller's own profile, not
+        denied - the Desktop hardcodes ``profile=default`` for its first RPC burst, and a
+        persisted bot selection survives a rail change, so denying either locked a crew member
+        out of their own agent (a deny every ~10 seconds) while serving it unchanged would hand
+        out another person's home;
+      * ``profiles.*`` name-targeted methods are checked on their ``name`` param too, closing
+        the read/OVERWRITE hole on another artist's profile.
+    """
+    p = params if isinstance(params, dict) else {}
+    method = _current_rpc_method.get()
+    targets = []
+    prof = str(p.get("profile") or "").strip()
+    if prof:
+        targets.append(("profile", prof))
+    if method in _PROFILE_NAMED_METHODS:
+        nm = str(p.get("name") or "").strip()
+        if nm:
+            targets.append(("name", nm))
+    if not targets:
+        return None  # unscoped RPCs run under the session's own home
+    try:
+        from hermes_cli.profile_acl import identity_from_user_id, profile_allowed
+        identity = identity_from_user_id(_transport_auth_user_id(current_transport()))
+        if not identity:
+            return None
+        from hermes_cli.profile_acl import profile_for
+        own = profile_for(identity)
+        for key, target in targets:
+            if profile_allowed(identity, target):
+                continue
+            if own:
+                # A mapped caller reaches exactly ONE profile, so any other name is a stale or
+                # hardcoded client selection (the Desktop's first burst says ``default``; a
+                # persisted bot selection survives a rail change). Serve the caller's OWN
+                # profile, never the requested one. No mapping -> deny (fail closed).
+                logger.info("profile_acl: retargeted ws %s -> %s (requested %s)",
+                            identity, own, target)
+                p[key] = own
+                continue
+            logger.warning("profile_acl: denied ws %s -> profile %s", identity, target)
+            return _err(rid, 4030, "This profile is not available to your account.")
+    except Exception as exc:  # never turn an ACL bug into a broken RPC surface
+        logger.error("profile_acl: ws check failed (%s); allowing", exc)
+    return None
+
+
 def _profile_scoped(handler):
     """Bind ``params['profile']``'s full runtime scope (HERMES_HOME + secrets + terminal policy) around a
     handler, so config.yaml ``${VAR}`` refs, provider credential checks and ``.env`` writes resolve to
@@ -490,6 +557,9 @@ def _profile_scoped(handler):
     LAUNCH profile's config.yaml while the worker's stayed unchanged (#85669).
     """
     def wrapper(rid, params):
+        denied = _acl_denied_ws(rid, params)
+        if denied is not None:
+            return denied
         p = params if isinstance(params, dict) else {}
         if str(p.get("profile") or "").strip():
             home = _profile_home(p.get("profile"))
@@ -756,11 +826,108 @@ def _err(rid, code: int, msg: str, data=None) -> dict:
     return {"jsonrpc": "2.0", "id": rid, "error": error}
 
 
+def _identity_routed_profile(method: str, params) -> str | None:
+    """The profile an interactive login's request should be routed to when the client named none.
+
+    ``profile_acl`` maps an identity (email / OIDC user id) to the profile that person owns, but it
+    only ENFORCES that mapping (``profile_allowed``); nothing APPLIED it. The Desktop connects with
+    no ``profile`` param, so ``session.create`` bound every artist's session to the LAUNCH profile:
+    their session rows, their credentials and (through the container ``.env``) their provider key
+    all resolved as the launch profile - so a crew member ran on the shared key and could not see
+    their own Drive token. Applied here, at the ONE registration seam, so split-module handlers
+    installed through ``HandlerRegistry`` are covered too.
+
+    Conservative by construction: only for methods whose contract declares ``profile``; never
+    overrides an explicit choice (the ACL already polices that); no interactive login (stdio,
+    internal credential, legacy token) or no mapping -> None, behaviour unchanged.
+    """
+    if not isinstance(params, dict):
+        return None
+    if str(params.get("profile") or "").strip():
+        return None  # explicit choice wins; the ACL polices it
+    contract = _contracts.METHODS.get(method)
+    if contract is None or "profile" not in getattr(contract.params, "model_fields", {}):
+        return None
+    try:
+        from hermes_cli.profile_acl import identity_from_user_id, profile_for
+        identity = identity_from_user_id(_transport_auth_user_id(current_transport()))
+        if not identity:
+            return None
+        return profile_for(identity)
+    except Exception as exc:  # never turn a routing bug into a broken RPC surface
+        logger.error("profile_acl: identity routing failed (%s); leaving profile unset", exc)
+        return None
+
+
+def _acl_filter_profiles_list(resp):
+    """Hide foreign profiles from a crew member's Bots rail.
+
+    Its HTTP twin ``GET /api/profiles`` is ACL-filtered (``profiles_router._acl_visible_profiles``),
+    but ``profiles.list`` - the rail's actual source - served every profile to every signed-in
+    user, so an artist saw bots they cannot open and selecting one failed with
+    "This profile is not available to your account."
+
+    Unfiltered for an admin, when enforcement is off, and when there is no interactive login
+    (stdio / internal credential / legacy token are operator-server surfaces).
+    """
+    if not isinstance(resp, dict):
+        return resp
+    try:
+        from hermes_cli.profile_acl import allowed_profiles, identity_from_user_id
+        identity = identity_from_user_id(_transport_auth_user_id(current_transport()))
+        if not identity:
+            return resp
+        allowed = allowed_profiles(identity)
+        if allowed is None:
+            return resp
+        result = resp.get("result")
+        if isinstance(result, dict) and isinstance(result.get("profiles"), list):
+            result["profiles"] = [p for p in result["profiles"]
+                                  if isinstance(p, dict) and str(p.get("name") or "") in allowed]
+    except Exception as exc:
+        # FAIL CLOSED (2026-10-20). This used to log and serve the UNFILTERED list, which handed a
+        # crew member every profile - engineering bots included - the moment identity resolution
+        # raised. profile_acl's own docstring declares fail-closed ("a missing, unreadable or
+        # malformed map denies every non-admin named-profile request"); this caller contradicted it.
+        #
+        # Safe by construction: the `if not identity: return resp` guard above returns BEFORE the
+        # risky work, so an operator surface (stdio / internal credential / legacy token) never
+        # reaches this branch. Only an INTERACTIVE caller can land here, and a denial with a clear
+        # message beats a leak.
+        logger.error("profile_acl: profiles.list filter failed (%s); DENYING (fail closed)", exc)
+        return {"result": {"profiles": []},
+                "error": "Your profile list could not be verified, so nothing is shown. "
+                         "This is a server-side fault, not your account; ask the operator."}
+    return resp
+
+
 def register_method(name: str, fn) -> None:
     """The ONE registration seam (``@method`` here and ``HandlerRegistry.install`` for the split
     modules). ``tests/tui_gateway/contracts/test_generated.py::test_every_method_has_a_contract`` and the
-    generator's ``assert_complete`` fail when a registered name has no contract."""
-    _methods[name] = fn
+    generator's ``assert_complete`` fail when a registered name has no contract.
+
+    The handler is wrapped to apply the caller's identity->profile mapping
+    (``_identity_routed_profile``) when the client sent no ``profile``: a logged-in artist's session
+    must run as THAT artist, not as the launch profile. The injected profile goes into a COPY, so
+    ``check_params_accepted`` still validates exactly what the client sent.
+    """
+    def routed(rid, params):
+        # Per-user profile isolation. ``_profile_scoped`` applies this for the split modules, but a
+        # core ``@method`` such as ``session.create`` never got wrapped - so an artist could name
+        # ANOTHER artist's profile and be handed that profile's home (sessions, credentials, Drive
+        # token). Applied before routing, so an explicit foreign profile is refused.
+        denied = _acl_denied_ws(rid, params)
+        if denied is not None:
+            return denied
+        target = _identity_routed_profile(name, params)
+        if target:
+            params = {**params, "profile": target}
+        resp = fn(rid, params)
+        if name == "profiles.list":
+            resp = _acl_filter_profiles_list(resp)
+        return resp
+
+    _methods[name] = routed
 
 
 def method(name: str):
