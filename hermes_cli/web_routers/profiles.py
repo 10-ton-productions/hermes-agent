@@ -199,6 +199,11 @@ def _acl_visible_profiles(request) -> Optional[set]:
         return set()
 
 
+def _acl_cache_token(request) -> tuple:
+    vis = _acl_visible_profiles(request)
+    return ("__acl__", None if vis is None else frozenset(vis))
+
+
 def _tag_rows(rows: list[dict[str, Any]], name: str, now: float) -> list[dict[str, Any]]:
     """Stamp session rows with their owning profile and the 300s active heuristic; SQLite
     stores flags as 0/1 and the sidebar needs booleans."""
@@ -380,7 +385,10 @@ def _sidebar_singleflight_cache(func):
 
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        key = tuple(bound.arguments.items())
+        # 10 Ton profile ACL: the caller's visible-profile set is part of the answer, so it is
+        # part of the key (a Request object would make every key unique and never hit).
+        key = tuple((k, _acl_cache_token(val)) if k == "request" else (k, val)
+                    for k, val in bound.arguments.items())
         cached = _lookup(key)
         if cached is not miss:
             return cached
