@@ -1,0 +1,74 @@
+services:
+  ff-hermes:
+    # Built by deploy/build.sh from hermes-agent-10ton (upstream image pinned by digest + patches).
+    image: ${HERMES_IMAGE:?set HERMES_IMAGE in .env}
+    restart: unless-stopped
+    cpus: 4  # box agent cap; see deploy/RUNBOOK.md for the MCP cold-start measurement
+    mem_limit: 14g  # observed cgroup peak 13.2 GiB incl. page cache (2026-11-18); bounds a runaway
+    cpu_shares: 512
+    entrypoint:
+    - /opt/hermes/docker/entrypoint-dispatch.sh
+    command:
+    - dashboard
+    - --host
+    - 0.0.0.0
+    - --no-open
+    ports:
+    - 127.0.0.1:${PUBLIC_PORT}:9119
+    - 127.0.0.1:4862:8642   # Hermes api_server platform (peer gateway) - loopback only
+    environment:
+      TZ: America/Denver
+      HERMES_HOME: /opt/data
+      HERMES_UID: '99'
+      HERMES_GID: '100'
+      HERMES_WRITE_SAFE_ROOT: /opt/data:/tmp
+      EGON_HOURS_DSN: postgres://backlot:@backlot-db:5432/backlot
+      EGON_HOURS_RECIPIENTS: austin@10ton.com,benton@10ton.com,dustin@10ton.com,kaysonspringer@gmail.com,kellyvrooman@gmail.com,ai.team@10ton.com,mike@10ton.com,ea@10ton.com,trent@10ton.com
+      EGON_SLACK_MAP: austin@10ton.com:U0AGAE5NHME,benton@10ton.com:U0BQ6S3G7R7,dustin@10ton.com:U0BKA7RMJN7,kaysonspringer@gmail.com:U0C7081U8E8,kellyvrooman@gmail.com:U0BRZU6GF9N,ai.team@10ton.com:U0BJ69ZF03Z,mike@10ton.com:U0BQAEEFKC2,ea@10ton.com:U0C320AJ1PW,trent@10ton.com:U0BR4RHUGKS
+      BACKLOT_DB_PASSWORD: ''
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PLAYWRIGHT_BROWSERS_PATH: /opt/hermes/.playwright
+      npm_config_install_links: 'false'
+      HERMES_WEB_DIST: /opt/hermes/hermes_cli/web_dist
+      HERMES_TUI_DIR: /opt/hermes/ui-tui
+      HERMES_INFERENCE_PROVIDER: custom
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      SLACK_BOT_TOKEN: ''
+      SLACK_APP_TOKEN: ''
+      SLACK_ALLOWED_USERS: ''
+      SLACK_REQUIRE_MENTION: ''
+      SLACK_HOME_CHANNEL: ''
+    healthcheck:
+      test: [CMD, curl, -fsS, -m, '5', http://127.0.0.1:9119/api/health]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    volumes:
+    - ./data:/opt/data
+    - /mnt:/mnt:ro,rslave
+    labels:
+    - traefik.enable=true
+    - traefik.http.routers.ff-hermes-srv.rule=Host(`ff-hermes.srv1713099.hstgr.cloud`)
+    - traefik.http.routers.ff-hermes-srv.entrypoints=websecure
+    - traefik.http.routers.ff-hermes-srv.tls.certresolver=letsencrypt
+    - traefik.http.routers.ff-hermes-srv.service=ff-hermes-svc
+    - traefik.http.routers.ff-hermes-prod.rule=Host(`hermes.frameforge.ai`)
+    - traefik.http.routers.ff-hermes-prod.entrypoints=websecure
+    - traefik.http.routers.ff-hermes-prod.tls.certresolver=letsencrypt
+    - traefik.http.routers.ff-hermes-prod.service=ff-hermes-svc
+    - traefik.http.services.ff-hermes-svc.loadbalancer.server.port=9119
+    networks:
+      default: {}
+      ff-review_default: {}
+      ff-gateway_default: {}
+      backlot_default: {}
+networks:
+  ff-review_default:
+    external: true
+  ff-gateway_default:
+    external: true
+  backlot_default:
+    external: true
