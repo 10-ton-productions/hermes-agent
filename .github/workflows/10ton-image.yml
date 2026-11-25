@@ -26,4 +26,5 @@ jobs:
           source deploy/upstream.env
           git fetch --no-tags https://github.com/NousResearch/hermes-agent.git "refs/tags/$UPSTREAM_TAG:refs/tags/$UPSTREAM_TAG"
       - name: build overlay image
+        shell: bash  # adds -o pipefail: a failed build fails the step instead of hiding behind tee
         run: deploy/build.sh | tee -a "$GITHUB_STEP_SUMMARY"

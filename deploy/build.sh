@@ -8,12 +8,15 @@ cd "$(git rev-parse --show-toplevel)"
 source deploy/upstream.env   # UPSTREAM_TAG, UPSTREAM_IMAGE (digest-pinned)
 [ -z "$(git status --porcelain -- . ':!deploy')" ] || { echo "build.sh: uncommitted source changes" >&2; exit 1; }
 rev=$(git rev-parse HEAD); short=${rev:0:10}
-files=$(git diff --name-only "$UPSTREAM_TAG" -- . ':!deploy' ':!.github')
+# Only files the image ships: tests/, website/ and docs *.md are in .dockerignore, so COPY would not find them.
+files=$(git diff --name-only "$UPSTREAM_TAG" -- . ':!deploy' ':!.github' ':!tests' ':!website' \
+  | awk '!/\.md$/ || /^(optional-)?skills\//')
+pyfiles=$(printf '%s\n' $files | grep '\.py$')
 gen=deploy/.Dockerfile.gen
 {
   echo "FROM $UPSTREAM_IMAGE"
   for f in $files; do echo "COPY --chown=root:root --chmod=644 $f /opt/hermes/$f"; done
-  echo "RUN /opt/hermes/.venv/bin/python -m compileall -q $(printf '/opt/hermes/%s ' $files)"
+  echo "RUN /opt/hermes/.venv/bin/python -m compileall -q $(printf '/opt/hermes/%s ' $pyfiles)"
   echo "LABEL org.opencontainers.image.source=https://github.com/10-ton-productions/hermes-agent-10ton \\"
   echo "      org.opencontainers.image.revision=$rev \\"
   echo "      org.opencontainers.image.version=$UPSTREAM_TAG-10ton.$short \\"
