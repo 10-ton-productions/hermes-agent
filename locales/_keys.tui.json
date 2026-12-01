@@ -628,6 +628,7 @@
   "libText.text.clarifyHead",
   "libText.text.clarifyReason",
   "libText.text.clarifyUnanswered",
+  "libText.text.clippedFragment",
   "libText.text.errorLabel",
   "libText.text.omittedChars",
   "libText.text.omittedLinesChars",

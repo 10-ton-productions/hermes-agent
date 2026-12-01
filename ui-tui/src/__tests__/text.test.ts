@@ -5,6 +5,7 @@ import {
   boundedLiveRenderText,
   buildToolTrailLine,
   buildVerboseToolTrailLine,
+  clippedHistoryBody,
   edgePreview,
   estimateRows,
   isToolTrailResultLine,
@@ -144,6 +145,31 @@ describe('boundedLiveRenderText', () => {
     expect(out).toContain('c\nd')
     expect(out).toContain(t('libText.text.omittedLinesChars', t('libText.text.showingLiveTail'), '2', '4'))
     expect(out).not.toContain('a\nb')
+  })
+})
+
+describe('clippedHistoryBody', () => {
+  it('leaves a body that fits untouched', () => {
+    expect(clippedHistoryBody('short body', 400)).toBe('short body')
+  })
+
+  it('names the arithmetic instead of a bare ellipsis', () => {
+    const body = 'x'.repeat(1000)
+    const out = clippedHistoryBody(body, 400)
+
+    expect(out.startsWith('x'.repeat(400))).toBe(true)
+    expect(out).toContain('600 of 1000 chars elided')
+    expect(out).toContain('showing the first 400')
+    expect(out).toContain('full message: /history 1000')
+    expect(out).toContain(t('libText.text.clippedFragment', '400', '600', '1000'))
+  })
+
+  it('counts the shown chars after the trailing whitespace at the cut is trimmed', () => {
+    const body = `${'a'.repeat(398)}  ${'b'.repeat(200)}`
+    const out = clippedHistoryBody(body, 400)
+
+    expect(out).toContain('showing the first 398')
+    expect(out).toContain('202 of 600 chars elided')
   })
 })
 

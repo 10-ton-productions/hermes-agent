@@ -101,6 +101,15 @@ export const libTextEn = {
         `[${prefix}; omitted ${lines} lines / ${chars} chars]`,
       /** {0} = label prefix, {1} = omitted char count (pre-formatted) */
       omittedChars: (prefix: string, chars: string) => `[${prefix}; omitted ${chars} chars]`,
+      /**
+       * A clipped message body read off the screen. Carries its own arithmetic and the way back to
+       * the whole text: a bare trailing `…` says something is missing but not how much, so a
+       * fragment can be quoted as though it were the message.
+       * {0} chars shown, {1} chars elided, {2} chars total — exact digits, because {2} doubles as
+       * the `/history` argument that renders the body whole.
+       */
+      clippedFragment: (shown: string, elided: string, total: string) =>
+        `…[TRUNCATED — ${elided} of ${total} chars elided; showing the first ${shown}, so a quotation of this is a fragment — full message: /history ${total}]…`,
       argsLabel: 'Args',
       resultLabel: 'Result',
       errorLabel: 'Error',

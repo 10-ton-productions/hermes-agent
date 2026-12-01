@@ -50,6 +50,21 @@ export const compactPreview = (s: string, max: number) => {
   return !one ? '' : one.length > max ? one.slice(0, max - 1) + '…' : one
 }
 
+/**
+ * `/history` clips every stored body to a char budget. A bare trailing `…` marks the cut but not
+ * its size, and a reader who quotes the visible part has no way to know what the message said.
+ * Name the arithmetic and the command that shows the whole body instead.
+ */
+export const clippedHistoryBody = (body: string, preview: number) => {
+  if (body.length <= preview) {
+    return body
+  }
+
+  const shown = body.slice(0, preview).trimEnd()
+
+  return `${shown}${t('libText.text.clippedFragment', String(shown.length), String(body.length - shown.length), String(body.length))}`
+}
+
 export const estimateTokensRough = (text: string) => (!text ? 0 : (text.length + 3) >> 2)
 
 export const edgePreview = (s: string, head = 16, tail = 28) => {

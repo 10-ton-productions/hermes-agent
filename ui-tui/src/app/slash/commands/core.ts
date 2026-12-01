@@ -23,6 +23,7 @@ import {
   configureTerminalKeybindings,
   isRemoteShellSession
 } from '../../../lib/terminalSetup.js'
+import { clippedHistoryBody } from '../../../lib/text.js'
 import type { Msg, PanelSection } from '../../../types.js'
 import type { StatusBarMode } from '../../interfaces.js'
 import { patchOverlayState } from '../../overlayStore.js'
@@ -560,7 +561,7 @@ export const coreCommands: SlashCommand[] = [
               )
             : t('slashCmd.core.history.empty'))
 
-        const clipped = body.length > preview ? `${body.slice(0, preview).trimEnd()}…` : body
+        const clipped = clippedHistoryBody(body, preview)
 
         return `[${tag}]\n${clipped}`
       })
