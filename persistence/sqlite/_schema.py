@@ -183,8 +183,26 @@ _SESSION_MODEL_USAGE_V20_SEED_SQL = """INSERT OR IGNORE INTO session_model_usage
                                  + COALESCE(cache_read_tokens, 0)
                                  + COALESCE(cache_write_tokens, 0)
                                  + COALESCE(reasoning_tokens, 0) > 0"""
+# 10 Ton: per-OWNER title uniqueness. A title is an identity only WITHIN one owner: two people
+# each legitimately hold their own "Bot Chat". The upstream index is UNIQUE(title) alone, so
+# exactly ONE conversation could exist per title per store.
+#
+# Two details that matter:
+#  * the NAME is new. Reusing an old name with IF NOT EXISTS would silently keep whatever
+#    definition that name already had.
+#  * the expression is NULL-safe. SQLite treats NULLs as DISTINCT in a UNIQUE index, so a
+#    bare (title, user_id) does NOT constrain two NULL-owner rows - it permits them.
+#    COALESCE(..., '') collapses NULL to one comparable value so unattributed chats stay
+#    constrained.
 _TITLE_UNIQUE_INDEX_SQL = (
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_title_unique ON sessions(title) WHERE title IS NOT NULL"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_title_owner_unique ON sessions("
+    "title, COALESCE(user_id, '')) WHERE title IS NOT NULL"
+)
+# Earlier shapes to retire on open: upstream's title-only index, and the bare
+# (title, user_id) one an interim migration created (which does not constrain NULL owners).
+_TITLE_UNIQUE_INDEX_RETIRED = (
+    "idx_sessions_title_unique",
+    "idx_sessions_title_user_unique",
 )
 _STALE_KEY_UPSERT_SQL = (
     "INSERT INTO state_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -1420,7 +1438,16 @@ def _ensure_unique_title_index(holder: StoreHolder, cursor: sqlite3.Cursor) -> N
     never dropped: the oldest keeps the title and newer ones become ``Title #k`` in started_at
     order, so the "#N"-preferring lookup still opens the newest (#126764). Among auto titles
     only, the newest highest-ranked keeps it; lower-ranked auto titles are cleared. Each change
-    is logged. Must never abort opening the DB, so the repair is guarded."""
+    is logged. Must never abort opening the DB, so the repair is guarded.
+    10 Ton: uniqueness is per OWNER (title, COALESCE(user_id, '')), so duplicates are judged within one owner."""
+    # Retire the earlier index shapes if present. Without this, a store migrated by
+    # hand silently reverts on the next open and a second per-user "Bot Chat" is
+    # refused again (measured: the title-only index was back in 16/24 stores).
+    for _retired in _TITLE_UNIQUE_INDEX_RETIRED:
+        try:
+            cursor.execute(f"DROP INDEX IF EXISTS {_retired}")
+        except sqlite3.Error:
+            logger.warning("Could not drop retired index %s; continuing", _retired)
     try:
         cursor.execute(_TITLE_UNIQUE_INDEX_SQL)
     except sqlite3.IntegrityError:
@@ -1429,14 +1456,17 @@ def _ensure_unique_title_index(holder: StoreHolder, cursor: sqlite3.Cursor) -> N
         cursor.execute("SAVEPOINT title_repair")
         try:
             rows = cursor.execute(
-                "SELECT rowid, title, title_source, started_at FROM sessions WHERE title IN "
-                "(SELECT title FROM sessions WHERE title IS NOT NULL GROUP BY title HAVING COUNT(*) > 1)"
+                # 10 Ton: grouped per OWNER. A title held by two owners is two people each
+                # holding their own "Bot Chat", not a duplicate.
+                "SELECT rowid, title, title_source, started_at, COALESCE(user_id, '') FROM sessions "
+                "WHERE (title, COALESCE(user_id, '')) IN (SELECT title, COALESCE(user_id, '') FROM sessions "
+                "WHERE title IS NOT NULL GROUP BY title, COALESCE(user_id, '') HAVING COUNT(*) > 1)"
             ).fetchall()
-            groups: dict[str, list] = {}
+            groups: dict[tuple, list] = {}
             for row in sorted(rows, key=lambda r: (_title_rank(r[2]), r[3], r[0]), reverse=True):
-                groups.setdefault(row[1], []).append(row)
+                groups.setdefault((row[1], row[4]), []).append(row[:4])
             user_rank = _TITLE_SOURCE_RANK[TITLE_SOURCE_USER]
-            for title, group in groups.items():
+            for (title, _owner), group in groups.items():
                 # User titles: the OLDEST keeps the base and newer ones get "#k" in
                 # chronological order, so resolve_session_by_title (which prefers the
                 # latest "#N") still lands on the newest session.
