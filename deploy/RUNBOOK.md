@@ -3,6 +3,7 @@
 Branch `10ton/main` = upstream release tag (see `upstream.env`) + 10 Ton patch commits + `deploy/`.
 The image is the upstream release image, pinned by digest, with the patched files copied in
 (`build.sh`). Nothing is bind-mounted over `/opt/hermes` any more.
+`uv` (pinned `UV_IMAGE` in `upstream.env`, copied to `/usr/local/bin/uv`) is baked in so production-toolkit `server/deploy.sh` can reinstall the tenton wheel in the `/opt/data` venvs.
 
 ## Patch series (rebased onto v0.23.6 on 2026-12-03; previously v0.23.2 on 2026-11-18)
 
