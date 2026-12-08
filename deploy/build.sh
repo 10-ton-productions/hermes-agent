@@ -16,6 +16,7 @@ gen=deploy/.Dockerfile.gen
 {
   echo "FROM $UPSTREAM_IMAGE"
   for f in $files; do echo "COPY --chown=root:root --chmod=644 $f /opt/hermes/$f"; done
+  echo "COPY --from=$UV_IMAGE /uv /usr/local/bin/uv"
   echo "RUN /opt/hermes/.venv/bin/python -m compileall -q $(printf '/opt/hermes/%s ' $pyfiles)"
   echo "LABEL org.opencontainers.image.source=https://github.com/10-ton-productions/hermes-agent-10ton \\"
   echo "      org.opencontainers.image.revision=$rev \\"
