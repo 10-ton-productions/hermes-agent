@@ -191,6 +191,10 @@ def _acl_visible_profiles(request) -> Optional[set]:
     aggregated rows (not just the profile switcher) stops a crew member from seeing other
     artists' session titles in the sidebar -- the ACL on open already blocks the content.
     """
+    if request is None:
+        # v1.0.0 lets an in-process caller skip the Request (``request: Request = None``);
+        # HTTP always injects one, so None is an internal surface, never a crew member.
+        return None
     try:
         from hermes_cli.profile_acl import allowed_profiles as _allowed, identity_from as _ident
         ident = _ident(getattr(request.state, "session", None))
@@ -938,7 +942,7 @@ def _merge_profile_tree(
 
 @sessions_router.get("/api/profiles/projects/tree")
 @_sidebar_singleflight_cache(fingerprint=_sidebar_projects_tree_fingerprint)
-def get_profiles_projects_tree(request: "Request", preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
+def get_profiles_projects_tree(request: "Request" = None, preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
     ``projects.tree`` over JSON-RPC answers for the backend's own profile only; this runs the
@@ -1001,7 +1005,7 @@ def _pr_url_from_tool_output(content: str) -> Optional[tuple[int, str]]:
 
 
 @sessions_router.post("/api/profiles/sessions/pull-requests")
-def post_profiles_sessions_pull_requests(body: SessionPrScanBody, profile: Optional[str] = None):
+def post_profiles_sessions_pull_requests(request: Request, body: SessionPrScanBody, profile: Optional[str] = None):
     """The PR each of these sessions opened, recovered from its own transcript: a session
     that starts in the main checkout and works in a worktree has no branch of its own, so
     its PR is invisible to the branch join — but ``gh pr create`` ran in the conversation
@@ -1019,7 +1023,12 @@ def post_profiles_sessions_pull_requests(body: SessionPrScanBody, profile: Optio
                 # Oldest-first, so a later `gh pr create` (the replacement PR) wins.
                 found[pr.session_id] = {"number": parsed[0], "url": parsed[1]}
 
+    # 10 Ton profile ACL: v1.0.0 added this cross-profile scan; a crew member's id list must
+    # not probe profiles outside their visibility.
+    _vis = _acl_visible_profiles(request)
     for name, home in _scoped_profile_targets("POST /api/profiles/sessions/pull-requests", profile):
+        if _vis is not None and name not in _vis:
+            continue
         _read_profile_db(name, home, None, _read)
 
     # ``scanned``: every id looked at, so the caller can remember "nothing there".

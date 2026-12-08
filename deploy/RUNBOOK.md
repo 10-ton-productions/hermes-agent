@@ -5,7 +5,7 @@ The image is the upstream release image, pinned by digest, with the patched file
 (`build.sh`). Nothing is bind-mounted over `/opt/hermes` any more.
 `uv` (pinned `UV_IMAGE` in `upstream.env`, copied to `/usr/local/bin/uv`) is baked in so production-toolkit `server/deploy.sh` can reinstall the tenton wheel in the `/opt/data` venvs.
 
-## Patch series (rebased onto v0.23.6 on 2026-12-03; previously v0.23.2 on 2026-11-18)
+## Patch series (rebased onto v1.0.0 on 2026-12-08, branch `upgrade/v1.0.0`; previously v0.23.6 on 2026-12-03)
 
 Kept (one commit each, reason in the commit body):
 - dashboard-auth: SSO first, `prompt=login`, `/api/auth/verify` forwardAuth for `/cards`, foreign-issuer → re-login, profile ACL in the auth gate (now also on the session-token header path new in v0.23)
@@ -18,6 +18,13 @@ Kept (one commit each, reason in the commit body):
 - providers: OpenAI-compatible routers use chat completions
 - profiles: sidebar cache keyed by the caller's visible profiles
 - cron: retry ladder recognises the provider-unreachable summary; run ledger keeps failures past eight hours
+
+Hand-merged at v1.0.0 (the code moved; behaviour kept):
+- `active_sessions.py`: upstream dropped the empty-key guard (an empty key now returns a disabled lease earlier), so the preempt block sits inside upstream's loop without the `if key:` wrapper
+- `web_routers/profiles.py`: upstream moved the sidebar cache to `_sidebar_singleflight_cache(fingerprint=...)` around `_sidebar_sessions_payload`; the ACL filter and the cache key (`_acl_cache_token`) ride on that function's `request` argument
+- `web_routers/sessions.py`: privacy gate and `_timeline_session_id(viewer)` kept next to upstream's transcript pool, `Response` and `tool_preview_chars`
+- the privacy gate only guards the `legacy` dashboard sessions path: v1.0.0 defaults `dashboard.sessions` to `gateway`, so the config must pin `dashboard.sessions: legacy`
+- `.github/workflows`: every upstream workflow stays deleted, including the ones v1.0.0 added
 
 Dropped at v0.23.6:
 - skills: `find_all_skills(include_editorial=)` (upstream no longer passes it)
