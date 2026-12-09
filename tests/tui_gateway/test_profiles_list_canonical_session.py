@@ -26,6 +26,9 @@ Contract under test:
 
 from __future__ import annotations
 
+# 10 Ton privacy patch: a canonical-session card never carries message text, so every
+# preview assertion below expects "" (title / time / count still resolve as upstream).
+
 import json
 
 import pytest
@@ -122,7 +125,7 @@ def test_canonical_session_is_the_bot_chat_row_not_latest(home):
     assert canonical["resolved_id"] == "forever1"
     assert canonical["root_title"] == "Bot Chat"
     assert canonical["title"] == "Bot Chat"
-    assert "forever chat content" in canonical["preview"]
+    assert canonical["preview"] == ""
     # last_session keeps its own contract: the most recently active session.
     assert row["last_session"]["id"] == "other1"
 
@@ -139,7 +142,7 @@ def test_canonical_session_resolves_hidden_row(home):
     # Canonical chats are always hidden — the registry lookup must see them.
     assert row["canonical_session"] is not None
     assert row["canonical_session"]["id"] == "hiddenchat"
-    assert "hidden bot chat content" in row["canonical_session"]["preview"]
+    assert row["canonical_session"]["preview"] == ""
     # …while the generic latest-session listing still excludes hidden rows.
     assert row["last_session"]["id"] == "visible1"
 
@@ -186,7 +189,7 @@ def test_canonical_session_resolves_compression_tip(home):
     assert canonical["resolved_id"] == "tip1"
     assert canonical["root_title"] == "Bot Chat"
     assert canonical["title"] == "Bot Chat (continued)"
-    assert "post-compression content" in canonical["preview"]
+    assert canonical["preview"] == ""
 
 
 def test_canonical_session_ignores_unmarked_normal_child(home):
@@ -202,7 +205,7 @@ def test_canonical_session_ignores_unmarked_normal_child(home):
     assert canonical["id"] == "root1"
     assert canonical["resolved_id"] == "root1"
     assert canonical["title"] == "Bot Chat"
-    assert "canonical bot content" in canonical["preview"]
+    assert canonical["preview"] == ""
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +311,7 @@ def test_canonical_session_archived_by_recoverable_reason_is_resurrected(home, r
     canonical = row["canonical_session"]
     assert canonical is not None
     assert canonical["id"] == "reaped1"
-    assert "surviving forever chat" in canonical["preview"]
+    assert canonical["preview"] == ""
 
     # Idempotence: a second listing resolves the same row again (the stale
     # end stamp was cleared, nothing re-hides or re-resurrects in a loop).
@@ -588,8 +591,8 @@ def test_canonical_session_scoped_per_profile_db(home):
     ops_db.close()
 
     rows = _profiles({})
-    assert "default profile content" in _row(rows, "default")["canonical_session"]["preview"]
-    assert "ops profile content" in _row(rows, "ops")["canonical_session"]["preview"]
+    assert _row(rows, "default")["canonical_session"]["id"] == "chat-default"
+    assert _row(rows, "ops")["canonical_session"]["id"] == "chat-ops"
 
 
 def test_profiles_list_opens_session_db_read_only(home, monkeypatch):
@@ -615,7 +618,7 @@ def test_profiles_list_opens_session_db_read_only(home, monkeypatch):
     monkeypatch.setattr(persistence_assembly, "open_persistence", writer)
 
     row = _row(_profiles({}), "default")
-    assert row["canonical_session"]["preview"]
+    assert row["canonical_session"]["preview"] == ""
     assert seen, "profiles.list should open the profile state.db"
     assert all(kind == "reader" for kind in seen)
 
@@ -644,4 +647,4 @@ def test_profiles_list_does_not_wait_out_write_lock(home):
     assert row["name"] == "default"
     canonical = row["canonical_session"]
     assert canonical is not None, "WAL readers must still resolve Bot Chat under a live writer"
-    assert "hello from bot" in canonical["preview"]
+    assert canonical["preview"] == ""
