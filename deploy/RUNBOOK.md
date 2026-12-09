@@ -64,6 +64,18 @@ These are cutover steps, not just staging notes:
 - Bundled skill sync updated `hermes-agent` and `arxiv` and kept the user-modified `computer-use`. Skill counts match production: 171 shared, 253 profile-local, 19 production-toolkit, 33 dev-kit-core.
 - Config schema migrates 56 → 57 on boot, with backups written under `backups/config/`.
 
+### v1.0.0 production cutover (2026-12-09 13:23–13:40Z, Dustin's go "Switch now")
+
+1. Pre-upgrade copies went to `/root/backups/ff-hermes/preupgrade-v100-20261209/`: the old compose (`docker-compose.v0236.yml`), the old `config.yaml.v0236`, the container inspect, and the new compose.
+2. `touch /run/ff-hermes-switch.lock` paused the host guards, then `docker stop -t 60 ff-hermes-ff-hermes-1`.
+3. With the container stopped, every `*.db` (98 files, 4.9 GB) was copied with cpio into `.../db`.
+4. Set `dashboard.sessions: legacy` in `data/config.yaml` and `chown 99:100 data/pending_messages` (it was root-owned, so pending-message recovery failed). Swapped the image tag in the compose file.
+5. `docker compose up -d --force-recreate`. The container took **6.5 min** to become healthy because the schema reconciled during that first boot, so `hermes sessions repair` afterwards reported "opens cleanly — no repair needed".
+6. Started the gateway the way the guard does, then removed the lock. Slack (profile frameforge) and api_server connected about 2 min later, and all 28 profile gateways showed running.
+7. Verified: one-shot "OK" from anthropic haiku (default), Ark (animation) and openai-api through ff-gateway; fleet-wake cron ran ok after the restart; `mcp-serve` plugin enabled; the host MCP bridge answers `channels_list`.
+
+Rollback: put back `docker-compose.v0236.yml` and `config.yaml.v0236`, restore the `db/` tree over `data/` with the container stopped, and `docker compose up -d --force-recreate`. The v0.23.6 image stays on the box.
+
 ## Switch-over and rollback
 
 Patch upgrades on the same data (v0.23.2 → v0.23.6): back up, set the new tag in
