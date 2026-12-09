@@ -51,6 +51,19 @@ sudo HERMES_IMAGE=<tag> docker compose -p ff-hermes-staging --env-file /docker/f
   -f deploy/compose/docker-compose.staging.yml up -d
 ```
 
+### v1.0.0 trial findings (2026-12-09, image `v1.0.0-10ton.b4dfe364b8`, copy 13 GB with caches/media excluded)
+
+These are cutover steps, not just staging notes:
+
+- `staging-prepare.sh` misses two Slack **user** tokens kept outside `.env`: `state/hermes-slack-user.json` and `state/slack-users/*.json`. Blank them on any copy.
+- Set `dashboard.sessions: legacy` in `config.yaml` **before** the first v1.0.0 start. v1.0.0 defaults to `gateway`, and the session-privacy patch only guards the legacy path.
+- The `state.db` schema is behind v1.0.0 (`no such column: sessions.project_id`). Because the 1.4 GB store is too big for the dashboard's 3 s online reconcile, session reads report the store unavailable until someone runs `hermes sessions repair` as the install owner (`docker exec -u hermes -e HERMES_HOME=/opt/data <c> /opt/hermes/.venv/bin/hermes sessions repair`). On the copy it took **42 s** and recovered all 4718 sessions. It writes a `state.db.malformed-backup-*` copy the same size as the store, so plan for disk.
+- Never run the `hermes` CLI as root inside the container. Even `--help` creates root-owned lease dirs under `installs/`, and after that every `hermes` command run as the install owner fails with "install state is not writable".
+- On first boot v1.0.0 downloads the default plugin `google` (the Gemini provider moved there) for every profile, and installs `qqbot` and `weixin` in the background. Production needs outbound network at cutover.
+- A `dashboard` container no longer starts per-profile gateways ("reconcile: skipping (dashboard container)"). All 28 profiles show as stopped until the host guard (`ff-hermes-gateway-guard.sh`) starts them. Check that the guard's `gateway run --no-supervise` call still works on v1.0.0 before cutover.
+- Bundled skill sync updated `hermes-agent` and `arxiv` and kept the user-modified `computer-use`. Skill counts match production: 171 shared, 253 profile-local, 19 production-toolkit, 33 dev-kit-core.
+- Config schema migrates 56 → 57 on boot, with backups written under `backups/config/`.
+
 ## Switch-over and rollback
 
 Patch upgrades on the same data (v0.23.2 → v0.23.6): back up, set the new tag in
