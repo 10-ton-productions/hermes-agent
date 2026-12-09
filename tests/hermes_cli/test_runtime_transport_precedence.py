@@ -35,13 +35,12 @@ class TestFallbackApiMode:
     def test_openai_api_official_hosts_resolve_codex_responses(self, base_url):
         assert _fallback_api_mode("openai-api", base_url) == "codex_responses"
 
-    def test_openai_api_unknown_custom_proxy_still_uses_declared_transport(self):
-        # Explicitly selected openai-api against a custom proxy keeps the
-        # provider's declared transport (mirrors determine_api_mode semantics;
-        # host identity is a separate question from provider selection).
+    def test_openai_api_unknown_custom_proxy_speaks_chat_completions(self):
+        # 10 Ton patch (determine_api_mode): OpenAI-compatible routers answer chat
+        # completions only, so the Responses wire is scoped to official OpenAI hosts.
         assert (
             _fallback_api_mode("openai-api", "https://proxy.corp.test/v1")
-            == "codex_responses"
+            == "chat_completions"
         )
 
     @pytest.fixture

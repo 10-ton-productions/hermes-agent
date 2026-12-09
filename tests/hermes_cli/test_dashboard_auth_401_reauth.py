@@ -228,7 +228,9 @@ class TestTransparentRefreshOnAccessTokenEviction:
         from tests.fixtures.storage_seed import seed_session
 
         with open_persistence(profile_scope()) as store:
-            seed_session(store, "refresh-owner-session", "cli")
+            # 10 Ton session privacy: a signed-in viewer sees only rows it owns, so the seeded row
+            # belongs to the stub identity (stub@example.test).
+            seed_session(store, "refresh-owner-session", "cli", user_id="stub@example.test")
 
         wrong = WrongProvider()
         _provider, valid_rt = self._build_rt_only_app()

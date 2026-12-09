@@ -5,7 +5,7 @@ The image is the upstream release image, pinned by digest, with the patched file
 (`build.sh`). Nothing is bind-mounted over `/opt/hermes` any more.
 `uv` (pinned `UV_IMAGE` in `upstream.env`, copied to `/usr/local/bin/uv`) is baked in so production-toolkit `server/deploy.sh` can reinstall the tenton wheel in the `/opt/data` venvs.
 
-## Patch series (rebased onto v0.23.6 on 2026-12-03; previously v0.23.2 on 2026-11-18)
+## Patch series (rebased onto v1.0.0 on 2026-12-08, branch `upgrade/v1.0.0`; previously v0.23.6 on 2026-12-03)
 
 Kept (one commit each, reason in the commit body):
 - dashboard-auth: SSO first, `prompt=login`, `/api/auth/verify` forwardAuth for `/cards`, foreign-issuer → re-login, profile ACL in the auth gate (now also on the session-token header path new in v0.23)
@@ -18,6 +18,13 @@ Kept (one commit each, reason in the commit body):
 - providers: OpenAI-compatible routers use chat completions
 - profiles: sidebar cache keyed by the caller's visible profiles
 - cron: retry ladder recognises the provider-unreachable summary; run ledger keeps failures past eight hours
+
+Hand-merged at v1.0.0 (the code moved; behaviour kept):
+- `active_sessions.py`: upstream dropped the empty-key guard (an empty key now returns a disabled lease earlier), so the preempt block sits inside upstream's loop without the `if key:` wrapper
+- `web_routers/profiles.py`: upstream moved the sidebar cache to `_sidebar_singleflight_cache(fingerprint=...)` around `_sidebar_sessions_payload`; the ACL filter and the cache key (`_acl_cache_token`) ride on that function's `request` argument
+- `web_routers/sessions.py`: privacy gate and `_timeline_session_id(viewer)` kept next to upstream's transcript pool, `Response` and `tool_preview_chars`
+- the privacy gate only guards the `legacy` dashboard sessions path: v1.0.0 defaults `dashboard.sessions` to `gateway`, so the config must pin `dashboard.sessions: legacy`
+- `.github/workflows`: every upstream workflow stays deleted, including the ones v1.0.0 added
 
 Dropped at v0.23.6:
 - skills: `find_all_skills(include_editorial=)` (upstream no longer passes it)
@@ -43,6 +50,31 @@ sudo deploy/staging-prepare.sh /home/claude/hermes-staging/data          # blank
 sudo HERMES_IMAGE=<tag> docker compose -p ff-hermes-staging --env-file /docker/ff-hermes/.env \
   -f deploy/compose/docker-compose.staging.yml up -d
 ```
+
+### v1.0.0 trial findings (2026-12-09, image `v1.0.0-10ton.b4dfe364b8`, copy 13 GB with caches/media excluded)
+
+These are cutover steps, not just staging notes:
+
+- `staging-prepare.sh` misses two Slack **user** tokens kept outside `.env`: `state/hermes-slack-user.json` and `state/slack-users/*.json`. Blank them on any copy.
+- Set `dashboard.sessions: legacy` in `config.yaml` **before** the first v1.0.0 start. v1.0.0 defaults to `gateway`, and the session-privacy patch only guards the legacy path.
+- The `state.db` schema is behind v1.0.0 (`no such column: sessions.project_id`). Because the 1.4 GB store is too big for the dashboard's 3 s online reconcile, session reads report the store unavailable until someone runs `hermes sessions repair` as the install owner (`docker exec -u hermes -e HERMES_HOME=/opt/data <c> /opt/hermes/.venv/bin/hermes sessions repair`). On the copy it took **42 s** and recovered all 4718 sessions. It writes a `state.db.malformed-backup-*` copy the same size as the store, so plan for disk.
+- Never run the `hermes` CLI as root inside the container. Even `--help` creates root-owned lease dirs under `installs/`, and after that every `hermes` command run as the install owner fails with "install state is not writable".
+- On first boot v1.0.0 downloads the default plugin `google` (the Gemini provider moved there) for every profile, and installs `qqbot` and `weixin` in the background. Production needs outbound network at cutover.
+- A `dashboard` container no longer starts per-profile gateways ("reconcile: skipping (dashboard container)"). All 28 profiles show as stopped until the host guard (`ff-hermes-gateway-guard.sh`) starts them. Check that the guard's `gateway run --no-supervise` call still works on v1.0.0 before cutover.
+- Bundled skill sync updated `hermes-agent` and `arxiv` and kept the user-modified `computer-use`. Skill counts match production: 171 shared, 253 profile-local, 19 production-toolkit, 33 dev-kit-core.
+- Config schema migrates 56 → 57 on boot, with backups written under `backups/config/`.
+
+### v1.0.0 production cutover (2026-12-09 13:23–13:40Z, Dustin's go "Switch now")
+
+1. Pre-upgrade copies went to `/root/backups/ff-hermes/preupgrade-v100-20261209/`: the old compose (`docker-compose.v0236.yml`), the old `config.yaml.v0236`, the container inspect, and the new compose.
+2. `touch /run/ff-hermes-switch.lock` paused the host guards, then `docker stop -t 60 ff-hermes-ff-hermes-1`.
+3. With the container stopped, every `*.db` (98 files, 4.9 GB) was copied with cpio into `.../db`.
+4. Set `dashboard.sessions: legacy` in `data/config.yaml` and `chown 99:100 data/pending_messages` (it was root-owned, so pending-message recovery failed). Swapped the image tag in the compose file.
+5. `docker compose up -d --force-recreate`. The container took **6.5 min** to become healthy because the schema reconciled during that first boot, so `hermes sessions repair` afterwards reported "opens cleanly — no repair needed".
+6. Started the gateway the way the guard does, then removed the lock. Slack (profile frameforge) and api_server connected about 2 min later, and all 28 profile gateways showed running.
+7. Verified: one-shot "OK" from anthropic haiku (default), Ark (animation) and openai-api through ff-gateway; fleet-wake cron ran ok after the restart; `mcp-serve` plugin enabled; the host MCP bridge answers `channels_list`.
+
+Rollback: put back `docker-compose.v0236.yml` and `config.yaml.v0236`, restore the `db/` tree over `data/` with the container stopped, and `docker compose up -d --force-recreate`. The v0.23.6 image stays on the box.
 
 ## Switch-over and rollback
 
