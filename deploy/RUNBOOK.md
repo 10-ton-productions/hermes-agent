@@ -74,7 +74,11 @@ These are cutover steps, not just staging notes:
 6. Started the gateway the way the guard does, then removed the lock. Slack (profile frameforge) and api_server connected about 2 min later, and all 28 profile gateways showed running.
 7. Verified: one-shot "OK" from anthropic haiku (default), Ark (animation) and openai-api through ff-gateway; fleet-wake cron ran ok after the restart; `mcp-serve` plugin enabled; the host MCP bridge answers `channels_list`.
 
-Rollback: put back `docker-compose.v0236.yml` and `config.yaml.v0236`, restore the `db/` tree over `data/` with the container stopped, and `docker compose up -d --force-recreate`. The v0.23.6 image stays on the box.
+Rollback (until 2026-12-10 13:30Z only): put back `docker-compose.v0236.yml` and `config.yaml.v0236`, restore the `db/` tree over `data/` with the container stopped, and `docker compose up -d --force-recreate`.
+
+After a day stable, with Dustin's OK, the `db/` tree, the staging copy and the pre-v1 snapshot were deleted on 2026-12-10 13:30Z. The compose and config backups and `container-inspect.json` remain in `/root/backups/ff-hermes/preupgrade-v100-20261209/`. The v0.23.6 image is gone too: the box's nightly `/etc/cron.d/docker-image-prune` runs `docker image prune -af --filter until=24h`, which removes any image no container uses once it is a day old. So a rollback is no longer a tag swap. It means rebuilding `v0.23.6-10ton.b121a3df1a` from that commit with `deploy/build.sh` (its `deploy/upstream.env` pins the upstream digest, which must still pull), and restoring `/opt/data` from the nightly R2 backup taken before the cutover, `r2-ff:frame-forge-backup/infra-backups/ff-hermes/ff-hermes-20261209.tar.zst` (written 03:25Z, about 10 hours before the switch; that job keeps 7 nightly plus 4 weekly copies, so this one ages out after about a month). Anything written after it is lost. Treat it as a new, planned change, not an emergency step.
+
+For the next upgrade: a rollback image only survives the prune while a container references it. Re-tagging does not help, because `until=24h` compares the image's build time, not its tag time. Keep it with a stopped container that points at it (`docker create --name hermes-rollback-<version> <image>`; `prune -a` keeps images any container uses, running or not), or save it with `docker save` next to the data backup. Remove that container once the rollback window closes.
 
 ## Switch-over and rollback
 
