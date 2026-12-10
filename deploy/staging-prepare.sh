@@ -8,6 +8,10 @@ D=${1:?staging data dir}
 find "$D" -maxdepth 3 -name .env -type f -print0 | while IFS= read -r -d '' f; do
   sed -i -E 's/^((SLACK|TELEGRAM|DISCORD|WHATSAPP|SIGNAL|MATRIX|MATTERMOST|EMAIL|SMS|TWILIO)[A-Z_]*)=.*/\1=/' "$f"
 done
+# Slack user tokens (posting as a person) live outside .env, in state/hermes-slack-user.json and state/slack-users/.
+{ grep -rlE 'xox[abp]-[0-9]' "$D/state" --include='*.json' 2>/dev/null || true; } | while IFS= read -r f; do
+  sed -i -E 's/xox([abp])-[0-9A-Za-z-]+/xox\1-REDACTED-STAGING/g' "$f"
+done
 find "$D" -maxdepth 4 -path '*/cron/jobs.json' -type f -print0 | while IFS= read -r -d '' f; do
   python3 - "$f" <<'PY'
 import json, sys
@@ -21,6 +25,6 @@ json.dump(d, open(p, "w"), indent=2)
 print(f"paused {n} cron jobs in {p}")
 PY
 done
-left=$( (grep -rhoE '^(SLACK|TELEGRAM)[A-Z_]*=.+' --include=.env "$D" 2>/dev/null || true) | wc -l)
+left=$( { grep -rhoE '^(SLACK|TELEGRAM)[A-Z_]*=.+' --include=.env "$D" 2>/dev/null; grep -rhoE 'xox[abp]-[0-9]' "$D/state" --include='*.json' 2>/dev/null; true; } | wc -l)
 echo "messaging tokens left: $left"
 [ "$left" = 0 ]
