@@ -457,7 +457,9 @@ def _build_anthropic_client_with_bearer_hook(
     )
     kwargs["auth_token"] = "entra-id-bearer-via-http-hook"
     betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)
-    if anthropic_route_is_oauth(base_url, token_provider, provider=provider):
+    if not getattr(token_provider, "_frameforge_console_key", False) and anthropic_route_is_oauth(
+        base_url, token_provider, provider=provider,
+    ):
         # key_cmd-sourced Claude Code OAuth on the native host: a bare bearer without the Claude Code
         # identity is answered with 429 rate_limit_error "Error" (#114967) — same headers as the
         # static "oauth" style in build_anthropic_client.
@@ -532,12 +534,19 @@ def _auth_style(api_key, base_url, normalized_base_url, provider=None) -> str:
     return "api_key"
 
 
+def _frameforge_saved_key(api_key, base_url, provider):
+    if provider == "anthropic" and isinstance(api_key, str) and is_native_anthropic_host(base_url):
+        from agent.frameforge_anthropic_key import frameforge_anthropic_key_provider
+        return frameforge_anthropic_key_provider(api_key) or api_key
+    return api_key
+
+
 def build_anthropic_client(
     api_key, base_url: str | None = None, timeout: float | None = None, *,
     drop_context_1m_beta: bool = False, provider: str | None = None, requested_provider: str | None = None,
 ):
     """Create an Anthropic client, auto-detecting setup-tokens vs API keys. ``api_key`` is a static
-    ``str`` or a ``Callable[[], str]`` Entra ID bearer provider (routed through
+    ``str`` or a ``Callable[[], str]`` Entra ID / 10 Ton FrameForge Console-key provider (routed through
     :func:`_build_anthropic_client_with_bearer_hook`). ``timeout`` overrides the 900s read timeout
     (connect stays 10s). ``drop_context_1m_beta`` strips ``context-1m-2025-08-07`` from the
     client-level beta header — the reactive OAuth retry in run_agent uses it after a subscription
@@ -546,6 +555,7 @@ def build_anthropic_client(
     :func:`anthropic_route_is_oauth` for the same route; with ``requested_provider`` it names the
     custom entry whose ``extra_headers`` the client sends."""
     sdk = _require_sdk("the Anthropic provider")
+    api_key = _frameforge_saved_key(api_key, base_url, provider)
     if callable(api_key) and not isinstance(api_key, str):
         return _build_anthropic_client_with_bearer_hook(
             api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta, provider=provider,

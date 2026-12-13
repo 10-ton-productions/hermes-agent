@@ -8,6 +8,7 @@ The image is the upstream release image, pinned by digest, with the patched file
 ## Patch series (rebased onto v1.0.0 on 2026-12-08, branch `upgrade/v1.0.0`; previously v0.23.6 on 2026-12-03)
 
 Kept (one commit each, reason in the commit body):
+- anthropic: native Anthropic requests read the key saved in FrameForge Admin settings › AI keys through `GET /api/v1/frameforge/ai-keys/anthropic`; the environment key remains the fallback. Set the same random `HERMES_AI_KEY_READ_TOKEN` in the Studio environment and in every Hermes profile's `.env` that uses native Anthropic (profile scopes do not inherit another profile's bearer). The endpoint URL is fixed to `https://frameforge.10ton.com`; no key or bearer belongs in git.
 - dashboard-auth: SSO first, `prompt=login`, `/api/auth/verify` forwardAuth for `/cards`, foreign-issuer → re-login, profile ACL in the auth gate (now also on the session-token header path new in v0.23)
 - profiles: per-user profile ACL (`hermes_cli/profile_acl.py`, map `/opt/data/crew-profile-map.json`)
 - sessions: session privacy as one router dependency; no message previews on shared cards (v0.23.6: ported to the `store.sessions` API)
