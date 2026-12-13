@@ -1,8 +1,9 @@
 """Anthropic credential sources, OAuth flows, and token resolution.
 
 ``resolve_anthropic_token()`` order: ``ANTHROPIC_TOKEN`` / ``CLAUDE_CODE_OAUTH_TOKEN``,
-``ANTHROPIC_API_KEY``, Hermes-owned OAuth grants in the ``auth.json`` credential
-pool, then ``~/.claude/.credentials.json`` / macOS Keychain as a borrowed fallback.
+the Anthropic key saved in FrameForge Admin settings, ``ANTHROPIC_API_KEY``, Hermes-owned
+OAuth grants in the ``auth.json`` credential pool, then ``~/.claude/.credentials.json`` /
+macOS Keychain as a borrowed fallback.
 ``~/.hermes/.anthropic_oauth.json`` (Hermes PKCE) and
 the Claude Code file are *singletons*: ``credential_pool._seed_from_singletons()``
 re-reads them on every ``load_pool()``, so a failed write here is a failed refresh
@@ -22,11 +23,15 @@ import secrets
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import OrderedDict
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, hermes_home_key
+from hermes_cli.urllib_security import open_credentialed_url
 from utils import atomic_json_write, base_url_hostname
 from agent.secret_scope import get_secret as _get_secret
 
@@ -46,6 +51,11 @@ _OAUTH_SCOPES = "org:create_api_key user:profile user:inference"
 # (_read_claude_code_credentials_from_keychain) and, since #98334, mirrors the
 # refresh write into it so the two stores stop diverging on a single-use rotation.
 _CLAUDE_CODE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+_FRAMEFORGE_KEY_PATH = "/api/v1/frameforge/ai-keys/anthropic"
+_FRAMEFORGE_KEY_TIMEOUT_SECONDS = 5.0
+_FRAMEFORGE_KEY_CACHE_SECONDS = 30.0
+_FRAMEFORGE_KEY_CACHE: dict[tuple[str, str, str], tuple[float, Optional[str]]] = {}
+_FRAMEFORGE_KEY_CACHE_LOCK = threading.Lock()
 
 
 def _getenv(name: str, default: str = "") -> str:
@@ -678,6 +688,56 @@ def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[st
     return None
 
 
+def _fetch_frameforge_anthropic_key(base_url: str, read_token: str) -> Optional[str]:
+    """Read the saved Console key without exposing either credential to logs or error text."""
+    request = urllib.request.Request(
+        base_url + _FRAMEFORGE_KEY_PATH,
+        headers={"Accept": "application/json", "Authorization": f"Bearer {read_token}"},
+    )
+    try:
+        with open_credentialed_url(request, timeout=_FRAMEFORGE_KEY_TIMEOUT_SECONDS) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        log = logger.debug if exc.code == 404 else logger.warning
+        log("FrameForge saved Anthropic key read returned HTTP %s; using the environment fallback", exc.code)
+        exc.close()
+        return None
+    except (OSError, ValueError, HTTPException) as exc:
+        logger.warning(
+            "FrameForge saved Anthropic key read failed (%s); using the environment fallback",
+            type(exc).__name__,
+        )
+        return None
+    if not isinstance(payload, dict) or payload.get("provider") != "anthropic":
+        logger.warning("FrameForge saved Anthropic key response was invalid; using the environment fallback")
+        return None
+    key = payload.get("key")
+    key = key.strip() if isinstance(key, str) else ""
+    if not key:
+        logger.warning("FrameForge saved Anthropic key response had no key; using the environment fallback")
+        return None
+    return key
+
+
+def _resolve_frameforge_anthropic_key() -> Optional[str]:
+    """Saved key, or None for the caller's env fallback. Cache both outcomes per profile and read token."""
+    read_token = _first_env("HERMES_AI_KEY_READ_TOKEN")
+    base_url = _first_env("FRAMEFORGE_API_URL").rstrip("/")
+    if not read_token or not base_url:
+        return None
+    token_fingerprint = hashlib.sha256(read_token.encode("utf-8")).hexdigest()
+    cache_key = (hermes_home_key(), base_url, token_fingerprint)
+    now = time.monotonic()
+    with _FRAMEFORGE_KEY_CACHE_LOCK:
+        cached = _FRAMEFORGE_KEY_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _FRAMEFORGE_KEY_CACHE_SECONDS:
+            return cached[1]
+    key = _fetch_frameforge_anthropic_key(base_url, read_token)
+    with _FRAMEFORGE_KEY_CACHE_LOCK:
+        _FRAMEFORGE_KEY_CACHE[cache_key] = (now, key)
+    return key
+
+
 def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Optional[str]:
     """Return *token* unless the pool holds an active cooldown for it on *model*.
 
@@ -708,7 +768,7 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
         return _available_anthropic_token(
             _prefer_refreshable_claude_code_token(token, _read_creds()) or token, model,
         )
-    api_key = _first_env("ANTHROPIC_API_KEY")  # an explicit API key must not be shadowed by discovered OAuth creds
+    api_key = _resolve_frameforge_anthropic_key() or _first_env("ANTHROPIC_API_KEY")
     if api_key:
         return _available_anthropic_token(api_key, model)
     # The pool's claude_code row mirrors the same externally owned refresh grant.
